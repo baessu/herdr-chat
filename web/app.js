@@ -203,17 +203,27 @@ function main() {
     }
   }
 
+  // A GET that hangs (Tailscale tunnel waking up, server stuck) used to leave the screen empty forever.
+  // ponytail: GET only; sends and uploads may legitimately take longer.
+  const GET_TIMEOUT = 20000;
+
   async function request(path, { method = 'GET', body } = {}) {
     if (MOCK) return mockApi(path, method, body);
     const headers = { Authorization: 'Bearer ' + state.token };
     if (body) headers['Content-Type'] = 'application/json';
-    let res;
+    const ctl = method === 'GET' && window.AbortController ? new AbortController() : null;
+    const timer = ctl && setTimeout(() => ctl.abort(), GET_TIMEOUT);
+    let res, data;
     try {
-      res = await fetch(path, { method, headers, body: body && JSON.stringify(body), cache: 'no-store' });
+      res = await fetch(path, { method, headers, body: body && JSON.stringify(body), cache: 'no-store', signal: ctl && ctl.signal });
+      data = await res.json().catch(() => ({}));
     } catch {
-      throw new ApiError(0, 'network', '서버에 연결할 수 없습니다.');
+      throw ctl && ctl.signal.aborted
+        ? new ApiError(0, 'timeout', '서버가 응답하지 않습니다. Tailscale 연결을 확인해 주세요.')
+        : new ApiError(0, 'network', '서버에 연결할 수 없습니다.');
+    } finally {
+      clearTimeout(timer);
     }
-    const data = await res.json().catch(() => ({}));
     if (res.status === 401) logout('토큰이 맞지 않습니다. 다시 입력해 주세요.');
     if (!res.ok) throw new ApiError(res.status, data.error, data.message);
     return data;
@@ -269,7 +279,13 @@ function main() {
   function saveToken(t) {
     state.token = t;
     localStorage.setItem('hc_token', t);
-    // EventSource cannot send headers, so the server also reads this cookie.
+    saveCookie(t);
+  }
+
+  // EventSource cannot send headers, so the server also reads this cookie. Safari keeps cookies set from
+  // script for 7 days at most while the token in localStorage stays, which left the live updates failing
+  // with 401 ("다시 연결 중…") a week after login. Writing it again at every start keeps it alive.
+  function saveCookie(t) {
     document.cookie = 'hc_token=' + enc(t) + '; path=/; max-age=31536000; SameSite=Strict' + (location.protocol === 'https:' ? '; Secure' : '');
   }
 
@@ -1969,8 +1985,13 @@ function main() {
     stopEvents();
     const es = new EventSource('/api/events');
     state.es = es;
+    state.esAt = Date.now();
     let opened = false;
+    // The server sends 'ping' every 15 s. A connection that went quiet (phone slept, network changed)
+    // can stay "open" without delivering anything; ESWatch notices and reconnects.
+    es.addEventListener('ping', () => { state.esAt = Date.now(); });
     es.addEventListener('open', () => {
+      state.esAt = Date.now();
       if (opened || state.retry > 1000) refresh(); // reconnected: catch up on what we missed
       opened = true;
       state.retry = 1000;
@@ -1984,7 +2005,7 @@ function main() {
       }
     });
     for (const type of ['terminal', 'message', 'gone']) {
-      es.addEventListener(type, (e) => { try { onEvent(type, JSON.parse(e.data)); } catch { /* ignore bad frame */ } });
+      es.addEventListener(type, (e) => { state.esAt = Date.now(); try { onEvent(type, JSON.parse(e.data)); } catch { /* ignore bad frame */ } });
     }
   }
 
@@ -1994,10 +2015,15 @@ function main() {
     if (state.docId) loadDoc();
   }
 
+  const ES_QUIET = 45000;
+  const esStale = () => !state.es || state.es.readyState === EventSource.CLOSED
+    || (state.es.readyState === EventSource.OPEN && Date.now() - state.esAt > ES_QUIET);
+  setInterval(() => { if (!MOCK && state.booted && !document.hidden && esStale()) connectEvents(); }, 15000);
+
   document.addEventListener('visibilitychange', () => {
     if (document.hidden || !state.booted) return;
     refresh();
-    if (!MOCK && (!state.es || state.es.readyState === EventSource.CLOSED)) connectEvents();
+    if (!MOCK && esStale()) connectEvents();
   });
 
   // ---------- push notifications ----------
@@ -2086,18 +2112,34 @@ function main() {
   // ---------- boot ----------
 
   async function boot() {
+    if (!MOCK) saveCookie(state.token);
+    if (!state.terminals.size) $('list').replaceChildren(el('div', 'list-msg', '목록을 불러오는 중…'));
     await loadTerminals();
     state.booted = true;
     connectEvents();
     route();
   }
 
+  // Drops the service worker and its cached copy of the app (not the token or drafts), then reloads.
+  async function resetApp() {
+    try {
+      const regs = navigator.serviceWorker ? await navigator.serviceWorker.getRegistrations() : [];
+      await Promise.all(regs.map((r) => r.unregister()));
+      if (window.caches) await Promise.all((await caches.keys()).map((k) => caches.delete(k)));
+    } catch { /* reload anyway */ }
+    location.reload();
+  }
+  window.hcResetApp = resetApp;
+
   function showBootError(e) {
     const box = el('div', 'list-msg', e.message);
     const retry = el('button', 'btn', '다시 시도');
     retry.type = 'button';
     retry.addEventListener('click', () => boot().catch(showBootError));
-    box.append(el('br'), retry);
+    const fresh = el('button', 'btn', '앱 새로 받기');
+    fresh.type = 'button';
+    fresh.addEventListener('click', resetApp);
+    box.append(el('br'), retry, ' ', fresh);
     $('list').replaceChildren(box);
   }
 
@@ -2283,6 +2325,7 @@ function main() {
   }
 
   // start last: mock state above must be initialised first
+  window.hcStarted = true; // index.html's guard shows a recovery box when this never happens
   if (!state.token) showLogin();
   else boot().catch((e) => { if (e.status !== 401) showBootError(e); });
 }

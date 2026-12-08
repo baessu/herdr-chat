@@ -1531,7 +1531,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     frame = q.get(timeout=15)
                 except queue.Empty:
-                    frame = b': keep-alive\n\n'
+                    frame = b'event: ping\ndata: {}\n\n'  # 이름 있는 이벤트여야 화면이 받고, 조용히 끊긴 연결을 알아챈다
                 if frame is None:
                     break
                 self.wfile.write(frame)

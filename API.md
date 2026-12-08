@@ -147,4 +147,8 @@ data: {"id": "t8p"}
 
 event: machine
 data: {"id": "macbook-pro", "state": "connected"}   // 기기 연결 상태가 바뀜(10초마다 확인)
+
+event: ping
+data: {}                         // 15초 동안 보낼 것이 없으면. 화면은 45초 넘게 아무것도 안 오면 다시 연결한다
 ```
+EventSource 는 헤더를 못 보내서 `hc_token` 쿠키로 인증한다. Safari 는 스크립트가 만든 쿠키를 7일까지만 두므로 화면이 시작할 때마다 다시 쓴다.

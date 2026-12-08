@@ -171,6 +171,31 @@
 </dialog>
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 <div id="debug" class="debug" hidden></div>
+<div id="boot-fail" class="boot-fail" hidden>
+  <p>앱을 시작하지 못했습니다.</p>
+  <p id="boot-fail-why" class="boot-fail-why"></p>
+  <button type="button" class="btn primary" onclick="location.reload()">다시 불러오기</button>
+  <button type="button" class="btn" onclick="hcReset()">앱 새로 받기</button>
+</div>
+<script>
+// If app.js never starts (failed to load, or threw before the end), show a way out instead of a blank page.
+// "앱 새로 받기" drops the service worker and its cached app copy; the token and drafts stay.
+window.hcReset = function () {
+  var sw = navigator.serviceWorker, done = function () { location.reload(); };
+  Promise.all([sw ? sw.getRegistrations().then(function (rs) { return Promise.all(rs.map(function (r) { return r.unregister(); })); }) : 0,
+    window.caches ? caches.keys().then(function (ks) { return Promise.all(ks.map(function (k) { return caches.delete(k); })); }) : 0])
+    .then(done, done);
+};
+(function () {
+  var why = '';
+  window.addEventListener('error', function (e) { if (!window.hcStarted && !why) why = (e.message || '스크립트 오류') + (e.lineno ? ' (' + e.lineno + '행)' : ''); });
+  setTimeout(function () {
+    if (window.hcStarted) return;
+    document.getElementById('boot-fail-why').textContent = why || '앱 파일을 받지 못했습니다.';
+    document.getElementById('boot-fail').hidden = false;
+  }, 8000);
+})();
+</script>
 <script src="app.js"></script>
 </body>
 </html>

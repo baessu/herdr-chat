@@ -545,3 +545,9 @@ body.browser-mode #readonly-note { display: none; }
 .browser-busy { flex: none; color: var(--accent); font-size: var(--fs-sm); }
 .tap-dot { position: absolute; width: 28px; height: 28px; margin: -14px 0 0 -14px; border-radius: 50%; background: rgba(42, 98, 224, 0.45); border: 2px solid #2a62e0; pointer-events: none; animation: tapfade 0.7s ease-out forwards; }
 @keyframes tapfade { to { transform: scale(1.8); opacity: 0; } }
+
+/* index.html boot guard: shown when app.js never started */
+.boot-fail { position: fixed; inset: 0; z-index: 1000; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 12px; padding: 24px; text-align: center; background: var(--bg, #1c1c1e); color: var(--fg, #f2f2f7); }
+.boot-fail[hidden] { display: none; }
+.boot-fail-why { opacity: .7; font-size: 14px; max-width: 320px; word-break: break-word; }
