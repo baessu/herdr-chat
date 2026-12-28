@@ -1,5 +1,7 @@
 """Read Claude Code / Codex transcript jsonl files into API.md messages, newest first from the end of the file."""
 from __future__ import annotations  # python3 3.9 (macOS 기본) 에서도 돌게
+
+import contextlib
 import json
 import os
 import re
@@ -41,22 +43,28 @@ def read_messages(kind: str, path: str, before: str | None = None, limit: int = 
     msgs = [m for msgs in reversed(out) for m in msgs]
     if kind == "claude" and before is None:
         msgs += _queued(path, end)
-    return msgs, cursor
+    return _mark_limits(msgs), cursor
 
 
 # ---- Claude input queue: messages typed while the agent works sit in a queue until they are delivered as a
 # `user` line (dequeue) or as a `queued_command` attachment (remove, reason absorbed_mid_turn).
-_queues = {}  # path -> (inode, scanned offset, [(enqueue offset, record)])
+_queues = {}  # path -> (inode, scanned offset, [(enqueue offset, record)], {content: dequeue offset})
 
 
 def _queue_state(path, end):
-    """Replay queue-operation lines forward; incremental per file so a refresh only reads new bytes."""
+    """Replay queue-operation lines forward; incremental per file so a refresh only reads new bytes.
+
+    `dequeue` 은 무엇을 꺼냈는지 적지 않아 맨 앞을 꺼냈다고 본다. 그런데 Claude 는 가끔 뒤의 것을 먼저 꺼낸다
+    (실측 2026-11-29: 알림 A·B·C 가 쌓인 뒤 dequeue 가 C 를 꺼내고 A·B 는 remove). 그러면 A 를 잘못 꺼낸 셈이라
+    'remove A' 가 짝을 못 찾고, 그 뒤로 한 칸씩 밀려 이미 전달된 글 하나가 며칠씩 '대기 중'으로 남았다.
+    짝 없는 remove 가 앞서 dequeue 로 꺼낸 글이면, 그 dequeue 가 실제로 꺼낸 것(그때 이미 쌓여 있던 것 중
+    가장 나중 것)을 대신 뺀다."""
     ino = os.stat(path).st_ino
     c = _queues.get(path)
     if not c or c[0] != ino or c[1] > end:
-        c = (ino, 0, [])
-    _, pos, q = c
-    q = list(q)
+        c = (ino, 0, [], {})
+    _, pos, q, taken = c
+    q, taken = list(q), dict(taken)
     with open(path, "rb") as f:
         f.seek(pos)
         for line in f:
@@ -74,11 +82,24 @@ def _queue_state(path, end):
                     i = next((i for i, (_, e) in enumerate(q) if e.get("content") == content), None)
                     if i is not None:
                         q.pop(i)
+                    elif _key(content) in taken:
+                        at = taken.pop(_key(content))
+                        older = [i for i, (off, _) in enumerate(q) if off < at]
+                        if older:
+                            q.pop(older[-1])
                 elif op in ("dequeue", "remove") and q:
-                    q.pop(0)
+                    _, e = q.pop(0)
+                    if op == "dequeue":
+                        taken[_key(e.get("content"))] = pos
+                        while len(taken) > 50:
+                            taken.pop(next(iter(taken)))
             pos += len(line)
-    _queues[path] = (ino, pos, q)
+    _queues[path] = (ino, pos, q, taken)
     return q
+
+
+def _key(content):
+    return content if isinstance(content, str) else json.dumps(content, sort_keys=True, ensure_ascii=False)
 
 
 def _queued(path, end):
@@ -414,15 +435,25 @@ def _codex_tool(p):
 
 # ---- sqlite-backed agents: path is "<db>" (Antigravity, one db per conversation) or "<db>#<session>" (opencode).
 # cursor = row number (seq/idx) of the oldest message on the page.
+@contextlib.contextmanager
 def _sqlite(path):
+    """Read-only connection that is always closed on exit.
+
+    `with sqlite3.connect(...)` only ends a transaction and leaves the file open; the server polls every 2s, so
+    Antigravity dbs piled up past launchd's 256-file limit and `hc` could no longer start (2026-12-07).
+    """
     import sqlite3
     from urllib.parse import quote
+    c = sqlite3.connect(f"file:{quote(path)}?mode=ro", uri=True)
     try:
-        c = sqlite3.connect(f"file:{quote(path)}?mode=ro", uri=True)
         c.execute("select 1 from sqlite_master limit 1")
-        return c
     except sqlite3.Error:  # WAL db in a folder we may not write -shm into
-        return sqlite3.connect(f"file:{quote(path)}?mode=ro&immutable=1", uri=True)
+        c.close()
+        c = sqlite3.connect(f"file:{quote(path)}?mode=ro&immutable=1", uri=True)
+    try:
+        yield c
+    finally:
+        c.close()
 
 
 def _db_path(path):
@@ -455,7 +486,7 @@ def _opencode_read(path, before, limit):
         msgs, cursor = _sql_messages(cur, _opencode_row, limit)
     if cursor and int(cursor) <= 0:
         cursor = None
-    return msgs, cursor
+    return _mark_limits(msgs), cursor
 
 
 def _opencode_row(row):
@@ -538,6 +569,54 @@ def _pb(b):
 AGY_USER, AGY_MODEL, AGY_TOOL, AGY_ERROR = 14, 15, 132, 17  # step_type values seen in agy 1.x conversation dbs
 
 
+# ---- 사용 한도 알림: 에이전트마다 말이 달라 글에서 다시 열리는 시각을 읽는다(실측 2026-12-11).
+# Claude "You've hit your 5-hour limit · resets 11pm (Asia/Seoul)", agy "Individual quota reached. … Resets in 44m15s.",
+# Codex "You've hit your usage limit … try again at 3:05 PM".
+LIMIT_RE = re.compile(r"quota reached|quota exceeded|hit your (?:[\w-]+ )?(?:usage )?limit|usage limit reached|"
+                      r"out of usage credits|RESOURCE_EXHAUSTED", re.I)
+RESET_IN = re.compile(r"resets? in (?:(\d+)h)?\s*(?:(\d+)m)?\s*(?:(\d+)s)?", re.I)
+RESET_AT = re.compile(r"(?:resets?|try again at|available again at)\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*([ap]m)?"
+                      r"(?:\s*\(([\w/+-]+)\))?", re.I)
+
+
+def limit_info(text, at_ms):
+    """한도 알림 글이면 {"reset_ms": 다시 열리는 시각|None}, 아니면 None. at_ms 는 그 글이 나온 시각."""
+    if not isinstance(text, str) or len(text) > 600 or not LIMIT_RE.search(text):
+        return None
+    at = (at_ms or 0) / 1000 or datetime.now().timestamp()
+    m = RESET_IN.search(text)
+    if m and any(m.groups()):
+        h, mi, se = (int(x or 0) for x in m.groups())
+        return {"reset_ms": int((at + h * 3600 + mi * 60 + se) * 1000)}
+    m = RESET_AT.search(text)
+    if m:
+        hh, mm, ap, tz = int(m.group(1)), int(m.group(2) or 0), (m.group(3) or "").lower(), m.group(4)
+        if ap:
+            hh = hh % 12 + (12 if ap == "pm" else 0)
+        if hh < 24 and mm < 60:
+            try:
+                from zoneinfo import ZoneInfo
+                zone = ZoneInfo(tz) if tz else None
+            except Exception:  # noqa: BLE001 - 모르는 시간대면 이 Mac 시각으로
+                zone = None
+            base = datetime.fromtimestamp(at, zone) if zone else datetime.fromtimestamp(at)
+            t = base.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if t.timestamp() <= at:
+                t = datetime.fromtimestamp(t.timestamp() + 86400, t.tzinfo)
+            return {"reset_ms": int(t.timestamp() * 1000)}
+    return {"reset_ms": None}
+
+
+def _mark_limits(msgs):
+    for m in msgs:
+        if m.get("role") != "user":
+            info = limit_info(m.get("text"), m.get("ts_ms"))
+            # 에이전트 답 속에서 '한도' 이야기를 한 것과 가리려고, 답 글은 다시 열리는 시각까지 있을 때만 본다.
+            if info and (info["reset_ms"] or m.get("role") == "tool"):
+                m["limit"] = info
+    return msgs
+
+
 def _agy_read(path, before, limit):
     with _sqlite(path) as c:
         cur = c.execute("select idx, step_type, step_payload from steps where idx<? and step_type in (?,?,?,?) "
@@ -545,7 +624,7 @@ def _agy_read(path, before, limit):
         msgs, cursor = _sql_messages(cur, _agy_row, limit)
     if cursor and int(cursor) <= 0:
         cursor = None
-    return msgs, cursor
+    return _mark_limits(msgs), cursor
 
 
 def _agy_row(row):
@@ -572,4 +651,17 @@ def _agy_row(row):
         args = json.loads(f.get("/5/4/3") or "{}")
     except ValueError:
         args = {}
-    return [_msg(f"agy-{idx}", "tool", "", ts, {"name": name, "summary": _first_str(args) if isinstance(args, dict) else ""})]
+    if name == "ask_question" and isinstance(args, dict):
+        # 실측 2026-12-11 agy 1.5.28: {"questions": [{"question", "options": [str…], "is_multi_select"}]}.
+        # 화면에만 뜨고 채팅에는 도구 한 줄로만 보이던 질문을 Codex 질문처럼 말풍선으로 보인다(답은 화면에서).
+        qs = [dict(q, multiSelect=bool(q.get("is_multi_select"))) for q in args.get("questions") or [] if isinstance(q, dict)]
+        ask = _ask_text(qs)
+        if ask:
+            return [dict(_msg(f"agy-{idx}", "assistant", ask, ts), ask=_ask_data(qs, "agy"))]
+    # write_file 의 첫 값은 내용(Content)이라 경로부터 보인다. 결과물 창도 이 경로로 '대화에서 언급'을 찾는다.
+    path = next((args[k] for k in AGY_PATH_KEYS if isinstance(args, dict) and isinstance(args.get(k), str)), None)
+    summary = _one_line(path) if path else _first_str(args) if isinstance(args, dict) else ""
+    return [_msg(f"agy-{idx}", "tool", "", ts, {"name": name, "summary": summary})]
+
+
+AGY_PATH_KEYS = ("Path", "TargetFile", "AbsolutePath", "File", "FilePath")

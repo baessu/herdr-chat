@@ -1,5 +1,7 @@
 """Map a herdr terminal (`hc get <t> --json` facts) to its agent transcript file. See README (How it works)."""
 from __future__ import annotations  # python3 3.9 (macOS 기본) 에서도 돌게
+
+import contextlib
 import json
 import os
 import re
@@ -61,7 +63,7 @@ def _opencode(pids, args, cwd):
         return None
     model = _arg(args, "--model", "-m")
     try:
-        with sqlite3.connect(f"file:{db}?mode=ro", uri=True) as c:
+        with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)) as c:
             rows = c.execute("select id, directory, model, time_created from session_v2 where parent_id is null "
                              "and time_created>=? order by time_updated desc", (int((start - 10) * 1000),)).fetchall()
     except sqlite3.Error:
@@ -119,13 +121,53 @@ def _agy_head(path):
     return head
 
 
+AGY_LOG_PID = re.compile(rb"Starting language server process with pid (\d+)")
+AGY_LOG_CONV = re.compile(rb"(?:Created|Streaming) conversation ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+_agy_logs = {}  # log path -> (bytes read, last conversation id)
+
+
+def _agy_log_conv(pids, start):
+    """agy 는 실행마다 log/cli-<시작 시각>.log 를 쓰고 첫 줄들에 pid, 대화를 열 때마다 `Created/Streaming
+    conversation <id>` 를 남긴다. 그 pid 의 마지막 대화가 지금 화면의 대화다(--conversation 재개·/new 도 따라감).
+    실측(agy 1.5.18, 2026-11-28): 같은 폴더에서 1초 차이로 띄운 둘을 시작 시각만으로는 못 갈랐다."""
+    want = {p for p in pids} | {c for p in pids for c in _children(p)}
+    for log in (HOME / ".gemini/antigravity-cli/log").glob("cli-*.log"):
+        try:
+            t = time.mktime(time.strptime(log.stem[4:], "%Y%m%d_%H%M%S"))
+        except ValueError:
+            continue
+        if not (start - 3 <= t <= start + 15):
+            continue
+        try:
+            with open(log, "rb") as f:
+                m = AGY_LOG_PID.search(f.read(8192))
+                if not m or int(m.group(1)) not in want:
+                    continue
+                done, conv = _agy_logs.get(str(log), (0, None))
+                f.seek(done)
+                chunk = f.read()
+        except OSError:
+            continue
+        cut = chunk.rfind(b"\n") + 1  # 쓰다 만 마지막 줄은 다음에 읽는다
+        found = AGY_LOG_CONV.findall(chunk[:cut])
+        conv = found[-1].decode() if found else conv
+        _agy_logs[str(log)] = (done + cut, conv)
+        return conv
+    return None
+
+
 def _agy(pids, args, cwd):
     start = _start(pids)
     if not start:
         return None
+    conv_dir = HOME / ".gemini/antigravity-cli/conversations"
+    for conv in (_agy_log_conv(pids, start), _arg(args, "--conversation")):
+        if conv and UUID.match(conv) and (conv_dir / f"{conv}.db").exists():
+            return {"kind": "agy", "path": str(conv_dir / f"{conv}.db"), "conversation_id": conv}
+    # 로그를 못 찾으면(옛 agy 등) 시작 시각·첫 지시로 짐작한다.
     prompt = _norm(_arg(args, "--prompt-interactive", "-i", "--prompt", "-p") or "")[:60]
     best = None
-    for p in (HOME / ".gemini/antigravity-cli/conversations").glob("*.db"):
+    for p in conv_dir.glob("*.db"):
         ts, ws, text = _agy_head(str(p))
         if not isinstance(ts, int) or ts < start - 5:
             continue
@@ -221,8 +263,58 @@ def _codex(pids, args, cwd):
 def _hit(st, tid, how):
     r = st.execute("select rollout_path from threads where id=?", (tid,)).fetchone()
     if r and os.path.exists(r[0]):
+        base = _fork_base(st, r[0])
+        if base:
+            return {"kind": "codex", "path": base, "thread_id": tid, "how": how + "+fork"}
         return {"kind": "codex", "path": r[0], "thread_id": tid, "how": how}
     return None
+
+
+def _fork_base(st, path):
+    """`codex fork <id>` 로 띄우고 아직 한 마디도 안 한 스레드는 기록 파일에 설정 줄뿐이고, 화면에는 갈라져 나온
+    원래 대화가 보인다(실측 2026-12-11 codex 0.171: session_meta.history_base = {thread_id, end_byte_offset}).
+    그때는 원래 대화의 갈라진 지점까지를 읽기 전용 사본으로 만들어 그 경로를 준다. 원래 기록은 Codex 가 .zst 로
+    압축해 두기도 한다. ponytail: 포크에서 대화를 시작하면 그 뒤로는 포크 파일만 보여 앞 이야기는 화면에서만 보인다."""
+    try:
+        if os.path.getsize(path) > 1 << 20:
+            return None
+        with open(path, "rb") as f:
+            head, rest = f.readline(), f.read()
+        if b'"response_item"' in rest:
+            return None  # 포크에서 이미 대화함
+        base = (json.loads(head).get("payload") or {}).get("history_base") or {}
+        parent, end = base.get("thread_id"), base.get("end_byte_offset")
+        if not (parent and UUID.match(parent) and isinstance(end, int) and end > 0):
+            return None
+        cache = HOME / "Library/Caches/herdr-chat/codex-forks"
+        out = cache / f"{parent}-{end}.jsonl"
+        if out.exists():
+            return str(out)
+        r = st.execute("select rollout_path from threads where id=?", (parent,)).fetchone()
+        src = r and r[0]
+        if not src:
+            return None
+        if os.path.exists(src):
+            opener = open
+        elif os.path.exists(src + ".zst"):
+            from compression import zstd  # 3.14+. 옛 Python 이면 ImportError 로 건너뜀
+            opener, src = zstd.open, src + ".zst"
+        else:
+            return None
+        cache.mkdir(parents=True, exist_ok=True)
+        tmp = out.with_suffix(".tmp")
+        with opener(src, "rb") as fi, open(tmp, "wb") as fo:
+            left = end
+            while left:
+                b = fi.read(min(left, 1 << 20))
+                if not b:
+                    break
+                fo.write(b)
+                left -= len(b)
+        os.replace(tmp, out)
+        return str(out)
+    except (OSError, ValueError, ImportError):
+        return None
 
 
 MAIN = "source not like '{\"subagent%' and id not in (select child_thread_id from thread_spawn_edges)"
@@ -306,7 +398,9 @@ def _procs():
     """{pid: (ppid, command basename, start epoch)} from a single `ps` (per-pid calls cost ~50ms each under load)."""
     def scan():
         out = {}
-        ps = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart=,comm="], capture_output=True, text=True).stdout
+        # lstart 는 지역 설정을 따른다(한국어 셸에서 띄우면 "토 11/28 …" 이라 못 읽는다).
+        ps = subprocess.run(["ps", "-A", "-o", "pid=,ppid=,lstart=,comm="], capture_output=True, text=True,
+                            env={**os.environ, "LC_ALL": "C"}).stdout
         for line in ps.splitlines():
             p = line.split(None, 7)
             if len(p) < 8:

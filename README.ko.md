@@ -74,6 +74,9 @@ python3 -m venv .venv && .venv/bin/pip install cryptography
 .venv/bin/python server.py
 ```
 
+이것도 선택입니다: `.venv/bin/pip install fonttools brotli` 를 깔면 글꼴이 박힌 큰 HTML 을 휴대폰용으로
+가볍게 줄이고, `brew install webp`(`cwebp`)를 깔면 박힌 그림도 줄입니다. 없으면 그 파일은 그대로 보냅니다.
+
 ## 설정
 
 모두 선택이며 환경 변수로 줍니다. 표는 [README.md](README.md#settings) 에 있습니다. 자주 쓰는 것:

@@ -97,11 +97,60 @@ class Queue(unittest.TestCase):
         self.assertEqual([(m["id"], m.get("queued")) for m in ms[-2:]], [("u21", None), (ms[-1]["id"], True)])
         self.assertEqual(ms[-1]["text"], "[t8p] 가짜 대기 C")
 
+    def test_out_of_order_dequeue_does_not_leave_ghost(self):
+        # 실측 2026-11-29: A·B·C 가 쌓인 뒤 dequeue 가 C 를 꺼내고 A·B 는 remove. 맨 앞(A)을 꺼냈다고 보면
+        # remove A 가 짝을 못 찾고 C 가 '대기 중'으로 남아 그 뒤로 계속 한 칸씩 밀렸다.
+        path = os.path.join(self.dir.name, "o.jsonl")
+        op = lambda o, c=None: json.dumps(dict({"type": "queue-operation", "operation": o,
+                                                "timestamp": "2026-11-29T12:06:12.000Z"}, **({"content": c} if c else {})))
+        with open(path, "w") as f:
+            f.write("\n".join([op("enqueue", "A"), op("enqueue", "B"), op("enqueue", "C"), op("dequeue"),
+                               op("remove", "A"), op("remove", "B"), op("enqueue", "D"), op("dequeue")]) + "\n")
+        self.assertEqual(T._queue_state(path, os.path.getsize(path)), [])
+
     def test_partial_last_line_is_ignored(self):
         with open(self.path, "a") as f:
             f.write('{"type":"queue-operation","operation":"dequeue"')  # writer mid-line
         ms, _ = T.read_messages("claude", self.path)
         self.assertEqual(sum(1 for m in ms if m.get("queued")), 2)
+
+
+class Limit(unittest.TestCase):
+    AT = 1796926000000  # 2026-12-11 03:06:40 +09:00
+
+    def test_reset_times(self):
+        self.assertEqual(T.limit_info("Individual quota reached. … Resets in 44m15s.", self.AT)["reset_ms"],
+                         self.AT + (44 * 60 + 15) * 1000)
+        r = T.limit_info("You've hit your 5-hour limit · resets 11pm (Asia/Seoul)", self.AT)["reset_ms"]
+        self.assertEqual(r, 1796997600000)  # 같은 날 23:00 KST
+        r = T.limit_info("You've hit your 5-hour limit · resets 1am (Asia/Seoul)", self.AT)["reset_ms"]
+        self.assertEqual(r, 1796918400000 + 86400000)  # 01:00 은 이미 지나 다음 날
+        self.assertEqual(T.limit_info("Third-party quota reached. Please switch to Gemini models", self.AT),
+                         {"reset_ms": None})
+        self.assertIsNone(T.limit_info("rate limit 처리를 추가했습니다", self.AT))
+
+    def test_answer_text_needs_reset_time(self):
+        ms = T._mark_limits([
+            {"role": "assistant", "text": "quota reached 문제를 고쳤습니다", "ts_ms": self.AT},
+            {"role": "tool", "text": "Third-party quota reached.", "ts_ms": self.AT},
+            {"role": "assistant", "text": "You've hit your 5-hour limit · resets 11pm (Asia/Seoul)", "ts_ms": self.AT}])
+        self.assertEqual(["limit" in m for m in ms], [False, True, True])
+
+
+class AgyAsk(unittest.TestCase):
+    def test_ask_question_becomes_question(self):
+        # 실측 2026-12-11 agy 1.5.28: ask_question 은 도구 단계로만 남아 채팅에 한 줄로만 보였다.
+        args = {"questions": [{"is_multi_select": False, "question": "범위를 어디까지로 잡을까요?",
+                               "options": ["가이드만", "가이드 + 스킬"]}]}
+        fields = [("/5/1/1", 1796914351), ("/5/4/2", "ask_question"), ("/5/4/3", json.dumps(args, ensure_ascii=False))]
+        orig = T._pb
+        T._pb = lambda b: iter(fields)
+        self.addCleanup(setattr, T, "_pb", orig)
+        [m] = T._agy_row((14, T.AGY_TOOL, b"x"))
+        self.assertEqual(m["role"], "assistant")
+        self.assertEqual(m["ask"]["tool"], "agy")
+        self.assertEqual([o["label"] for o in m["ask"]["questions"][0]["options"]], ["가이드만", "가이드 + 스킬"])
+        self.assertIn("1. 가이드만", m["text"])
 
 
 class Codex(unittest.TestCase):
@@ -194,3 +243,20 @@ class SqliteAgentsTest(unittest.TestCase):
         self.assertEqual(T._opencode_row(user)[0]["text"], "[t1] 하이")
         roles = [(m["role"], m["text"] or m["tool"]["summary"]) for m in T._opencode_row(asst)]
         self.assertEqual(roles, [("tool", "/a"), ("assistant", "답")])
+
+
+class SqliteCloseTest(unittest.TestCase):
+    """2026-12-07: the server polls every 2s; unclosed Antigravity dbs hit launchd's 256-file limit and hc stopped."""
+
+    def test_connections_are_closed(self):
+        import sqlite3
+        d = tempfile.mkdtemp()
+        db = os.path.join(d, 'conv.db')
+        with sqlite3.connect(db) as c:
+            c.execute('create table steps (idx integer, step_type integer, step_payload blob)')
+        before = len(os.listdir('/dev/fd'))
+        for _ in range(300):
+            with T._sqlite(db) as c:
+                c.execute('select count(*) from steps').fetchone()
+        self.assertLessEqual(len(os.listdir('/dev/fd')) - before, 2)
+        shutil.rmtree(d)

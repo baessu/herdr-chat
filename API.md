@@ -25,6 +25,7 @@
   "space": "웹사이트 리뉴얼", "tab": "UX·UI 설계", // where 를 첫 " / " 에서 나눔. where 없으면 "(위치 없음)"·null
   "status": "working",            // working | blocked | done | idle | null(상태 보고 없음)
   "turn": 39, "status_ms": 1794656252418,
+  "limit": null,                  // 상태가 error 이고 그 글이 사용 한도 알림이면 {"reset_ms": 다시 열리는 시각|null}. SSE terminal 에도 온다
   "chat": true,                   // 대화 기록 파일과 짝지어졌으면 true, 아니면 화면만. 다른 기기는 remote.py 로 그 기기에서 짝짓는다(30초 재사용)
   "writable": true                // 셸(zsh·sh·bash)·Herdr 는 false
 }]}
@@ -65,8 +66,9 @@
   "size": 152828, "mtime_ms": 1794656252418,
   "source": "mentioned"}],         // mentioned: 대화 기록 최근 500개 메시지에 나온 경로, recent: cwd 아래 24시간 안에 바뀐 파일
 ```
-- 같은 응답에 `"links": [{"url": "https://…", "host": "…", "ts_ms": …}]`: 에이전트 답에 나온 http(s) 링크, 최신순 50개. 다른 기기 터미널은 files 는 빈 목록, links 만.
-- rel 은 cwd 기준, cwd 밖이면 `~/…`. mentioned 가 먼저, 그다음 recent 최신순 50개. 화면 모드 터미널은 recent 만, 다른 기기 터미널은 지금 빈 목록.
+- 같은 응답에 `"links": [{"url": "https://…", "host": "…", "ts_ms": …}]`: 에이전트 답에 나온 http(s) 링크, 최신순 50개.
+- rel 은 cwd 기준, cwd 밖이면 `~/…`. mentioned 가 먼저, 그다음 recent 최신순 50개. 화면 모드 터미널은 recent 만.
+- 다른 Mac 터미널도 같다: filescan.py 를 그 기기에서 `hc exec` 로 돌려 그 기기의 홈 기준으로 고르고 읽는다(2026-12-07). 그 기기 파일은 텍스트 2MB·그 외 약 2.9MB까지(hc 출력 한도).
 - recent 는 숨김·`.git`·`node_modules`·`.venv`·`__pycache__` 폴더를 건너뛰고 파일 5000개·1초에서 멈춘다.
 
 ## GET /api/files/{file_id}
@@ -74,6 +76,15 @@
 - 열리는 조건(목록을 만들 때와 열 때 모두 검사): 실제 경로가 홈 아래, 경로의 어느 칸도 `.` 으로 시작하지 않음, 어느 칸에도 `key secret token credential password .pem .p12 id_rsa` 가 없음, 확장자 `md markdown txt log csv tsv json html htm png jpg jpeg gif webp svg pdf`, 텍스트 2MB·그 외 30MB.
 - html·svg 는 `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; …` 로 고유 출처 샌드박스에서 열린다(앱 토큰·쿠키·API 에 닿지 않음).
 - 오류(JSON): 404 `file_not_found`(목록 밖 id·서버 재시작 뒤 → 목록을 다시 받는다), 403 `file_not_allowed`(링크 바꿔치기 등), 413 `file_too_large`.
+
+## GET /api/files/{file_id}/view  →  `{"url": "/v/<열쇠>/<이름>"}`
+토큰 없이 열리는 보기 주소(12시간). 앱은 HTML·PDF 를 이 주소로 띄우고 '새 탭에서 열기' 도 이 주소다
+(홈 화면 앱의 저장소가 Safari 와 따로라 쿠키가 없어도 열리게).
+- 열쇠(무작위 32자)는 토큰으로 이 요청을 한 화면만 받는다. 서버를 다시 켜면 모두 사라진다.
+- HTML 이면 `/v/<열쇠>/<상대 경로>` 로 그 HTML 이 있는 폴더 아래 파일도 연다(그림·CSS·JS·글꼴·소리·영상).
+  `..`·폴더 밖·숨김·비밀 이름·그 밖의 확장자는 403. HTML 이 홈 바로 아래에 있으면 그 HTML 만 연다.
+- html·svg 는 여전히 고유 출처 샌드박스(앱 토큰·저장소에 못 닿음)이고, 같은 주소의 파일과 흔한 CDN
+  (cdnjs·jsdelivr·unpkg·Tailwind·jQuery·esm.sh·Plotly·d3·Google Fonts)만 불러온다. 그림·영상은 https 어디서나.
 
 ## GET /api/terminals/{id}/messages?before=<cursor>&limit=50
 최신 limit 개를 오래된→최신 순서로 준다. 위로 스크롤하면 `before` 로 더 받는다.
@@ -86,12 +97,18 @@
  "messages": [{
    "id": "<기록 파일 안 고유값>", "role": "user",   // user | assistant | tool
    "text": "마크다운 원문", "ts_ms": 1794656252418,
-   "tool": {"name": "Bash", "summary": "ls ~/Projects"}   // role=tool 일 때만
+   "tool": {"name": "Bash", "summary": "ls ~/Projects"},  // role=tool 일 때만
+   "limit": {"reset_ms": 1796926335000}   // 사용 한도 알림일 때만(Claude "resets 11pm (Asia/Seoul)", agy "Resets in 44m15s", Codex "try again at 3:05 PM"). 시각을 못 읽으면 null
  }],
  "cursor": "<더 오래된 쪽을 받을 값, 끝이면 null>"}
 ```
 - 생각 과정(reasoning)·토큰 집계·내부 이벤트는 넣지 않는다. 도구 호출은 한 줄 요약만.
 - `source=screen` 이면 messages 는 1개(role=tool, name="screen")이고 text 가 화면 글자다.
+- 최신 페이지(before 없음, source=transcript)에는 `"etag"` 가 붙는다. 다음 요청에 `&known=<etag>` 를 주면,
+  서버가 그 페이지를 기억하고 있을 때 바뀐 끝부분만 보낸다: `"delta": {"base", "drop", "keep"}` 이고
+  messages 는 새로 붙일 것만 든다. 화면은 base 페이지의 `messages[drop:drop+keep]` 뒤에 붙여 전체를 만든다.
+  delta 가 없으면 전체 페이지다(서버가 base 를 잊었거나 겹치는 데가 없음). 휴대폰 데이터 절약용이다(2026-12-01).
+- 1KB 이상 글자 응답(JSON·HTML·JS·CSS·SVG)은 `Accept-Encoding: gzip` 이면 gzip 으로 보낸다.
 - `"queued": true`(선택): 에이전트가 일하는 중이라 아직 전달되지 않고 대기 중인 user 메시지다(Claude 만). 최신 페이지(before 없음)의 끝에만 붙고, id 는 `queue-<숫자>` 다. 전달되면 사라지고 같은 글이 일반 user 메시지로 나온다.
 
 ## GET /api/terminals/{id}/screen?lines=60
@@ -99,7 +116,10 @@
 
 ## POST /api/terminals/{id}/send   `{"text": "..."}`
 ## POST /api/terminals/{id}/keys   `{"keys": ["enter"]}`
-허용 키: `enter esc up down left right tab 1 2 3 4 5 6 7 8 9 y n ctrl+c`.
+허용 키: `enter esc up down left right tab 1 2 3 4 5 6 7 8 9 y n ctrl+c ctrl+k`.
+- `"prompt": true` (승인 창 버튼): 보내기 직전에 화면을 다시 읽어, 승인 창이 없거나 그 번호(또는 선택지의 key)가 없으면 보내지 않고 409 `prompt_gone`.
+- `GET …/prompt` 는 `{"prompt": …, "idle": bool}`. 승인 창이 없고 화면 맨 아래에 빈 입력칸(`───` / `>` / `───`)이 있으면 `idle: true` 다. herdr 가 blocked 라 해도 앱은 이때 답 기다림 패널을 띄우지 않는다. 터미널 목록(`/api/terminals`)과 `terminal` 이벤트의 `status` 도 이 기준으로 `done` 으로 바꿔 내보낸다(이 기기 터미널만, 같은 상태는 10초 재사용).
+- 승인 창(`GET …/prompt` 의 `options`)에 `key` 가 있으면 번호 대신 그 키를 보낸다. Antigravity 하위 에이전트 승인("… needs approval for …", `ctrl+k approve`)은 `{"n": 1, "label": "승인", "key": "ctrl+k"}` 하나로 나온다.
 ## POST /api/terminals/{id}/attach   `{"name": "photo.jpg", "data": "<base64>"}`
 파일을 터미널 옆 전용 폴더에 놓는다(`hc put`, 아무것도 입력하지 않음. 터미널이 끝나면 지워짐). 다른 기기 터미널은 그 기기에 놓인다.
 - 성공: `{"ok": true, "path": "<터미널 쪽 경로>", "name": "<실제로 놓인 이름>", "size": <바이트>}`. 이 path 를 send 글에 넣어 에이전트에게 알린다.

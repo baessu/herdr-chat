@@ -80,6 +80,10 @@ python3 -m venv .venv && .venv/bin/pip install cryptography
 .venv/bin/python server.py
 ```
 
+Also optional: `.venv/bin/pip install fonttools brotli` makes large HTML files with embedded fonts lighter on
+the phone, and `brew install webp` (`cwebp`) does the same for embedded images. Without them those files
+are sent as they are.
+
 ## Settings
 
 All optional, as environment variables:

@@ -260,9 +260,35 @@ function main() {
     return new Promise((resolve) => d.addEventListener('close', () => resolve(d.returnValue === 'ok'), { once: true }));
   }
 
-  function badge(node, status) {
-    node.className = 'badge ' + (status || '');
-    node.textContent = STATUS[status] || '상태 없음';
+  function badge(node, status, t) {
+    const lim = t && status === 'error' && t.limit;
+    node.className = 'badge ' + (lim ? 'limit' : status || '');
+    node.textContent = lim ? '한도' + (t.limit.reset_ms ? ' · ' + resetLabel(t.limit.reset_ms, true) : '') : STATUS[status] || '상태 없음';
+  }
+
+  // Usage-limit notices: "오전 3:12" (today), "내일 오후 11:00", plus "44분 뒤" when asked.
+  function resetLabel(ms, short) {
+    const d = new Date(ms);
+    const now = new Date();
+    const day = (x) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
+    const diffDay = Math.round((day(d) - day(now)) / 86400000);
+    const hm = d.toLocaleTimeString('ko-KR', { hour: 'numeric', minute: '2-digit' });
+    const when = (diffDay === 1 ? '내일 ' : diffDay > 1 ? (d.getMonth() + 1) + '/' + d.getDate() + ' ' : '') + hm;
+    if (short) return when.replace(/^(오전|오후) /, '').replace(/^내일 (오전|오후) /, '내일 ');
+    const left = Math.round((ms - Date.now()) / 60000);
+    if (left <= 0) return when + ' (지났습니다. 다시 보내 보세요)';
+    const rel = left >= 60 ? Math.floor(left / 60) + '시간' + (left % 60 ? ' ' + (left % 60) + '분' : '') : left + '분';
+    return when + ' (' + rel + ' 뒤)';
+  }
+
+  function limitCard(m) {
+    const box = el('div', 'limit-card');
+    box.dataset.id = m.id;
+    box.append(el('div', 'limit-title', '⏳ 사용 한도에 도달했습니다'));
+    box.append(el('div', 'limit-when', m.limit.reset_ms ? '다시 쓸 수 있는 시각: ' + resetLabel(m.limit.reset_ms)
+      : '다시 열리는 시각이 글에 없습니다. 다른 모델로 바꾸거나 잠시 뒤 다시 보내 보세요.'));
+    box.append(el('div', 'limit-orig', m.text));
+    return box;
   }
 
   function fmtTime(ms) {
@@ -334,7 +360,23 @@ function main() {
 
   function setSyncing(on) { $('sync').hidden = !on; }
 
-  // Prefetch while idle: every waiting terminal, then the 8 most recently changed, one at a time.
+  // Latest page of a conversation. Sends the etag of the cached page so the server returns only
+  // what changed (delta: keep base messages[drop, drop+keep), then append the new ones).
+  async function fetchLatest(id) {
+    const have = cache[id] && cache[id].messages;
+    const known = have && have.etag ? '&known=' + enc(have.etag) : '';
+    const d = await api(tpath(id, 'messages?limit=' + LIMIT + known));
+    if (!d.delta) return d;
+    if (!have || have.etag !== d.delta.base) return api(tpath(id, 'messages?limit=' + LIMIT)); // cache moved on meanwhile
+    const { drop, keep } = d.delta;
+    const full = Object.assign({}, d, { messages: have.messages.slice(drop, drop + keep).concat(d.messages) });
+    delete full.delta;
+    return full;
+  }
+
+  // Prefetch while idle: every waiting terminal, then the 4 most recently changed, one at a time.
+  // ponytail: 4 to save phone data; waiting ones are what people open from a notification.
+  const PREFETCH_OTHERS = 4;
   let prefetchTimer = null, prefetching = false;
   function schedulePrefetch() {
     clearTimeout(prefetchTimer);
@@ -348,12 +390,12 @@ function main() {
       const ts = [...state.terminals.values()].filter((t) => t.chat && t.id !== state.current);
       const recent = (a, b) => (b.status_ms || 0) - (a.status_ms || 0);
       const waiting = ts.filter((t) => t.status === 'blocked').sort(recent);
-      const others = ts.filter((t) => t.status !== 'blocked').sort(recent).slice(0, 8);
+      const others = ts.filter((t) => t.status !== 'blocked').sort(recent).slice(0, PREFETCH_OTHERS);
       for (const t of [...waiting, ...others]) {
         const c = cache[t.id];
         if (c && c.messages && !c.dirty && c.at >= (t.status_ms || 0)) continue;
         try {
-          const d = await api(tpath(t.id, 'messages?limit=' + LIMIT));
+          const d = await fetchLatest(t.id);
           if (d.source !== 'screen') cachePut(t.id, { messages: d });
         } catch { break; }
       }
@@ -635,7 +677,7 @@ function main() {
     if (!t.chat) b.append(el('span', 'chip', '화면만'));
     if (!t.writable) b.append(el('span', 'chip', '보기 전용'));
     const bd = el('span');
-    badge(bd, t.status);
+    badge(bd, t.status, t);
     b.append(bd);
     return b;
   }
@@ -801,6 +843,7 @@ function main() {
       setFilesOpen(false);
       state.files = { id, list: [] };
       state.prompt = null;
+      state.idle = false;
       state.asking = false;
       state.askTool = null;
       $('suggest').hidden = true;
@@ -861,7 +904,7 @@ function main() {
     $('files-pane').hidden = !on;
     $('messages').hidden = on || state.screenOpen;
     $('files-btn').setAttribute('aria-pressed', String(on));
-    if (on) renderFiles();
+    if (on) { renderFiles(); loadFiles(); } // 가진 목록을 먼저 보이고 새 목록으로 바꾼다
   }
 
   // 정렬: 출처별(기본) · 최신순 · 종류별. 링크도 한 줄짜리 결과물로 함께 다룬다.
@@ -997,6 +1040,24 @@ function main() {
     $('doc-sub').textContent = [f.rel, fmtSize(f.size), fmtTime(f.mtime_ms)].filter(Boolean).join(' · ');
     $('doc-open').href = url;
     const body = $('doc-body');
+    // Viewer link: works without the app's token (new tab, other browser), and lets HTML load files next to it.
+    let view = url, frame = url, total = 0, full = null;
+    if (!MOCK) {
+      try {
+        // Phones and tablets get images shrunk to screen size (WebP); the original stays one tap away.
+        const v = await api('/api/files/' + enc(fid) + '/view' + (TOUCH ? '?compact=1' : ''));
+        total = v.light || v.total || 0;
+        const hash = (lite) => (v.total ? '#total=' + v.total + (lite ? '&lite=1' : '') : '');
+        view = v.url;
+        // HTML opens through a small screen that shows download progress until the page and its files arrive.
+        frame = f.kind === 'html' && v.frame ? v.frame + hash(v.compact) : v.url;
+        $('doc-open').href = f.kind === 'html' && v.tab ? v.tab + hash(v.compact) : v.url;
+        if (f.kind === 'html' && v.full_frame && v.total > v.light) {
+          full = { frame: v.full_frame + hash(false), tab: v.full_tab + hash(false), size: v.total };
+        }
+      } catch { /* fall back to the token URL */ }
+      if (state.fileId !== fid) return;
+    }
     body.classList.toggle('frame', f.kind === 'html' || f.kind === 'pdf');
     if (f.kind === 'image') {
       const img = el('img', 'file-img');
@@ -1007,12 +1068,35 @@ function main() {
     if (f.kind === 'html' || f.kind === 'pdf') {
       const fr = el('iframe', 'file-frame');
       // html: scripts may run but in an opaque origin -- never add allow-same-origin
-      if (f.kind === 'html') fr.setAttribute('sandbox', 'allow-scripts');
+      if (f.kind === 'html') fr.setAttribute('sandbox', 'allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads');
       fr.title = f.name || '';
-      fr.src = url;
       const nodes = [fr];
       if (f.kind === 'pdf') nodes.unshift(el('p', 'source-note', 'iPhone·iPad 에서는 첫 쪽만 보일 수 있습니다. 전체는 위의 \'새 탭에서 열기\' 로 보세요.'));
-      return body.replaceChildren(...nodes);
+      if (full) {
+        const note = el('p', 'source-note', '휴대폰용으로 줄인 그림입니다. ');
+        const orig = el('button', 'link-btn', '원본 그림으로 보기 (약 ' + fmtSize(full.size) + ')');
+        orig.type = 'button';
+        orig.addEventListener('click', () => {
+          fr.src = full.frame;
+          $('doc-open').href = full.tab;
+          note.textContent = '원본 그림입니다.';
+        });
+        note.append(orig);
+        nodes.unshift(note);
+      }
+      const size = total || f.size || 0;
+      if (size <= BIG_VIEW) {
+        fr.src = frame;
+        return body.replaceChildren(...nodes);
+      }
+      // Big (e.g. a deck with 30 large images, ~50MB): ask first, so a phone does not download it by accident.
+      const box = el('div', 'big-file');
+      box.append(el('p', null, '그림까지 합쳐 약 ' + fmtSize(size) + '입니다. 셀룰러에서는 오래 걸리고 데이터를 많이 씁니다.'));
+      const go = el('button', 'btn', '여기서 보기');
+      go.type = 'button';
+      go.addEventListener('click', () => { if (!fr.src) fr.src = frame; body.replaceChildren(...nodes); });
+      box.append(go, el('p', 'source-note', '\'새 탭에서 열기\' 를 누르면 새 탭에서만 받습니다.'));
+      return body.replaceChildren(box);
     }
     body.textContent = '불러오는 중…';
     let text;
@@ -1036,6 +1120,8 @@ function main() {
   }
 
   const CSV_MAX = 1000;
+  const TOUCH = window.matchMedia && matchMedia('(pointer: coarse)').matches; // phone/tablet: shrink images
+  const BIG_VIEW = 5 * 1024 * 1024; // above this, HTML/PDF wait for a tap instead of loading on open
   function csvTable(text, sep) {
     const rows = parseCsv(text, sep, CSV_MAX + 1);
     const wrap = el('div', 'table');
@@ -1056,9 +1142,10 @@ function main() {
     $('chat-name').textContent = t.title || t.id;
     $('chat-agent').replaceChildren(agentIcon(t.agent));
     $('chat-sub').textContent = [machineLabel(machineOf(t)), t.where, t.id].filter(Boolean).join(' · ');
-    badge($('chat-status'), t.status);
-    $('chat-state').className = 'state ' + (t.status || '');
-    $('chat-state').textContent = STATUS[t.status] || '';
+    badge($('chat-status'), t.status, t);
+    const lim = t.status === 'error' && t.limit;
+    $('chat-state').className = 'state ' + (lim ? 'limit' : t.status || '');
+    $('chat-state').textContent = lim ? '사용 한도' + (t.limit.reset_ms ? ' · ' + resetLabel(t.limit.reset_ms) + ' 초기화' : '') : STATUS[t.status] || '';
     $('composer').hidden = !t.writable;
     $('readonly-note').hidden = !!t.writable;
     $('readonly-note').textContent = '이 터미널은 셸이라 여기서 보낼 수 없습니다. 화면 보기만 됩니다.';
@@ -1089,6 +1176,7 @@ function main() {
   function nearBottom(box) { return box.scrollHeight - box.scrollTop - box.clientHeight < 80; }
 
   function renderMessage(m) {
+    if (m.limit && typeof m.limit === 'object') return limitCard(m);
     if (m.role === 'tool') {
       const d = el('details', 'tool');
       const s = el('summary');
@@ -1309,7 +1397,7 @@ function main() {
       }
     }
     clearInterval(browserTimer);
-    browserTimer = setInterval(() => { if (!document.hidden) load(); }, 3000);
+    browserTimer = setInterval(() => { if (!document.hidden) load(); }, 5000); // each frame is a JPEG; taps reload at once
     requestAnimationFrame(load);
   }
 
@@ -1323,6 +1411,7 @@ function main() {
     setScreenOpen(false);
     setFilesOpen(false);
     state.prompt = null;
+    state.idle = false;
     state.asking = false;
     document.body.classList.add('in-chat');
     $('empty').hidden = true;
@@ -1537,7 +1626,7 @@ function main() {
     if (cached) { applyMessages(cached, true); setSyncing(true); }
     let data;
     try {
-      data = await api(tpath(id, 'messages?limit=' + LIMIT));
+      data = await fetchLatest(id);
     } catch (e) {
       if (state.current === id) { setSyncing(false); toast('대화를 불러오지 못했습니다: ' + e.message); }
       return;
@@ -1665,10 +1754,19 @@ function main() {
     const t = cur();
     // A Claude question is answered from its card in the chat, so the raw screen panel stays closed.
     const claudeAsk = state.asking && state.askTool === 'claude';
-    const on = !!t && !claudeAsk && (t.status === 'blocked' || state.asking || !!state.prompt);
+    // Just answered from the card: herdr's status can still say 'blocked' for a while after the agent moved on
+    // (2026-12-11 Antigravity: panel stayed up while it searched the web). Stay closed until the status changes
+    // or a new prompt shows up on screen.
+    const a = state.answered;
+    const answered = !!t && !!a && a.id === t.id && a.ms === t.status_ms && !state.prompt;
+    // herdr can report 'blocked' while the screen shows an empty input box (2026-12-11 Antigravity
+    // 'Approve plan' after a finished answer). Nothing to pick then, so keep the panel closed.
+    const idle = state.idle && !state.prompt && !state.asking;
+    const on = !!t && !claudeAsk && !answered && !idle && (t.status === 'blocked' || state.asking || !!state.prompt);
     $('blocked').hidden = !on;
     if (!on) return;
     const p = state.prompt;
+    $('blocked').querySelector('.blocked-head span').textContent = p ? '눌러서 답해 주세요.' : '아래 화면을 보고 골라 주세요.';
     $('quick').hidden = !t.writable || !!p;
     $('blocked-screen').hidden = !!p;
     $('prompt-card').hidden = !p;
@@ -1684,6 +1782,7 @@ function main() {
     const t = cur();
     const seq = ++promptSeq;
     if (!t || !t.writable || (t.status && t.status !== 'blocked')) {
+      state.idle = false;
       if (state.prompt) { state.prompt = null; updateBlocked(); }
       return;
     }
@@ -1691,24 +1790,75 @@ function main() {
       const d = await api(tpath(id, 'prompt'));
       if (seq !== promptSeq || state.current !== id) return;
       const next = d && d.prompt;
-      if (JSON.stringify(next) !== JSON.stringify(state.prompt)) { state.prompt = next || null; updateBlocked(); }
+      const idle = !!(d && d.idle);
+      if (JSON.stringify(next) !== JSON.stringify(state.prompt) || idle !== !!state.idle) {
+        state.prompt = next || null; state.idle = idle; updateBlocked();
+      }
     } catch { /* keep the last view */ }
+  }
+
+  // Approval prompts come in English and differ per agent. Show a short Korean label (the original stays
+  // underneath in small type), the command in a wrapped code box, and 허용/거절 side by side with the
+  // "keep allowing" variants as smaller rows below.
+  const PROMPT_Q = [
+    [/run (this|the following) command|would you like to run/i, '이 명령을 실행할까요?'],
+    [/grant requested permission/i, '이 권한을 줄까요?'],
+    [/needs approval for (\S+)/i, (m) => `${m[1]} 실행을 승인할까요?`],
+    [/make this edit|apply (this|these) (edit|change)|write to|create file/i, '파일을 고칠까요?'],
+    [/proceed\?/i, '진행할까요?'],
+  ];
+  function promptLabel(label) {
+    const l = label.toLowerCase();
+    const no = /^(no|deny|cancel|reject)\b|^아니/.test(l);
+    const persist = /persist|settings\.json|don't ask again|always allow for|always deny for/.test(l);
+    const conv = /in this (conversation|session)|for this (conversation|session)/.test(l);
+    if (no) {
+      if (/tell (claude|codex|.*) (what|how)/.test(l)) return { ko: '거절하고 다르게 지시', kind: 'no' };
+      return { ko: conv ? '이 대화에서 계속 거절' : persist ? '항상 거절 (설정에 저장)' : '거절', kind: conv || persist ? 'more' : 'no' };
+    }
+    if (/^(yes|allow|approve|proceed|승인|허용)/.test(l)) {
+      if (conv) return { ko: '이 대화에서는 계속 허용', kind: 'more' };
+      if (persist || /always|don't ask/.test(l)) return { ko: '앞으로 계속 허용 (설정에 저장)', kind: 'more' };
+      return { ko: '허용', kind: 'yes' };
+    }
+    return { ko: label, kind: 'more', raw: true };
   }
 
   function renderPrompt(p, t) {
     const box = $('prompt-card');
     box.replaceChildren();
-    box.append(el('div', 'prompt-q', p.question || '진행할까요?'));
-    if (p.detail) box.append(el('pre', 'prompt-detail', p.detail));
-    const opts = el('div', 'prompt-opts');
-    for (const o of p.options) {
-      const b = el('button', 'btn prompt-opt' + (/^(no|아니)/i.test(o.label) ? ' no' : o.n === 1 ? ' primary' : ''), o.label);
+    const q = p.question || '';
+    const hit = PROMPT_Q.map(([re, ko]) => [q.match(re), ko]).find(([m]) => m);
+    box.append(el('div', 'prompt-q', hit ? (typeof hit[1] === 'function' ? hit[1](hit[0]) : hit[1]) : (q || '진행할까요?')));
+    if (hit && q) box.append(el('div', 'prompt-orig', q));
+    const detail = (p.detail || '').replace(/^Requesting permission for:\s*/i, '').trim();
+    if (detail) box.append(el('pre', 'prompt-detail', detail));
+    const main = el('div', 'prompt-main');
+    const more = el('div', 'prompt-more');
+    const mk = (o, cls) => {
+      const lab = promptLabel(o.label);
+      const b = el('button', 'btn prompt-opt ' + cls);
       b.type = 'button';
-      b.dataset.n = o.n;
+      b.dataset.keys = JSON.stringify(o.keys || [String(o.key || o.n)]); // arrow menus send ↑/↓… then Enter
       b.disabled = !t.writable;
-      opts.append(b);
+      b.append(el('span', 'po-ko', lab.ko));
+      if (!lab.raw && lab.ko !== o.label && cls === 'more') b.append(el('span', 'po-orig', o.label));
+      b.title = o.label;
+      return [b, lab.kind];
+    };
+    const labs = p.options.map((o) => [o, promptLabel(o.label).kind]);
+    // one plain 허용 and one plain 거절 go side by side; everything else is a secondary row
+    // no plain Yes (e.g. only 'Allow for this session'): the first allow-type option becomes the main button
+    const yes = labs.find(([, k]) => k === 'yes') || labs.find(([o]) => /^(yes|allow|approve|proceed)/i.test(o.label));
+    const no = labs.find(([, k]) => k === 'no');
+    for (const [o, k] of labs) {
+      if (yes && o === yes[0]) main.prepend(mk(o, 'primary')[0]);
+      else if (no && o === no[0]) main.append(mk(o, 'no')[0]);
+      else if (!yes && !no && o === labs[0][0]) main.append(mk(o, 'primary')[0]);
+      else more.append(mk(o, 'more')[0]);
     }
-    box.append(opts);
+    box.append(main);
+    if (more.childElementCount) box.append(more);
   }
 
   $('prompt-card').addEventListener('click', async (e) => {
@@ -1716,12 +1866,16 @@ function main() {
     if (!b || b.disabled) return;
     const id = state.current;
     $('prompt-card').querySelectorAll('button').forEach((x) => { x.disabled = true; });
-    if (await post(tpath(id, 'keys'), { keys: [b.dataset.n] })) {
-      toast('보냈습니다');
+    let err = null;
+    try { await api(tpath(id, 'keys'), { method: 'POST', body: { keys: JSON.parse(b.dataset.keys), prompt: true } }); } catch (e) { err = e; }
+    if (!err || err.code === 'prompt_gone') {
+      toast(err ? err.message : '보냈습니다');
+      state.answered = { id, ms: cur() && cur().status_ms };
       state.prompt = null;
       updateBlocked();
-      setTimeout(() => { if (state.current === id) { loadPrompt(); loadLatest(false); } }, 1500);
+      setTimeout(() => { if (state.current === id) { loadPrompt(); loadLatest(false); } }, err ? 0 : 1500);
     } else {
+      toast(err.message);
       $('prompt-card').querySelectorAll('button').forEach((x) => { x.disabled = false; });
     }
   });
@@ -2011,7 +2165,7 @@ function main() {
 
   function refresh() {
     loadTerminals().catch(() => {});
-    if (state.current) loadLatest(false);
+    if (state.current) { loadLatest(false); loadFiles(); } // 백그라운드에 있던 동안 놓친 결과물도 다시 받는다
     if (state.docId) loadDoc();
   }
 

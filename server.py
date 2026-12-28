@@ -1,8 +1,10 @@
 """herdr-chat server: API.md over http.server, stdlib only. Usage: python3 server.py [--port 5393]"""
 import argparse
 import base64
+import gzip
 import hashlib
 import hmac
+import html
 import json
 import mimetypes
 import os
@@ -20,7 +22,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
+import filescan
 import hc_client
+from filescan import (FILE_KINDS, FILES_ROOT, MAX_TEXT_FILE, TEXT_EXT, FileError, mentioned_links,  # noqa: F401
+                      mentioned_paths, recent_files, safe_file)
 from hc_client import HcError
 
 try:  # Web Push 는 .venv 의 cryptography 가 있어야 한다. 없으면 푸시만 꺼진다.
@@ -39,7 +44,6 @@ ROOT = Path(__file__).resolve().parent
 WEB = Path(os.environ.get('HERDR_CHAT_WEB', ROOT / 'web')).resolve()
 LOG_DIR = Path(os.environ.get('HERDR_CHAT_LOG_DIR', ROOT / 'logs'))
 CONFIG_DIR = Path(os.environ.get('HERDR_CHAT_CONFIG_DIR', Path.home() / '.config/herdr-chat'))
-FILES_ROOT = os.environ.get('HERDR_CHAT_FILES_ROOT') or str(Path.home())  # 결과물은 이 폴더 아래만 연다
 TOKEN_FILE = Path(os.environ.get('HERDR_CHAT_TOKEN_FILE', Path.home() / '.config/herdr-chat/token'))
 
 SHELLS = {'zsh', 'sh', 'bash', 'fish', 'Herdr'}
@@ -49,7 +53,7 @@ PANEL_PROGRAMS = {'claude': ['claude'], 'codex': ['codex'], 'shell': None}
 RUN_WRAPPER = ('case "${SHELL##*/}" in bash|zsh|sh) s=$SHELL ;; *) s=/bin/zsh ;; esac\n'
                'exec "$s" -lic \'"$@"; exec "$0" -li\' "$s" "$@"')
 FOREGROUND_AGENTS = {'claude': 'claude-code', 'codex': 'codex'}
-KEYS = {'enter', 'esc', 'up', 'down', 'left', 'right', 'tab', *'123456789', 'y', 'n', 'ctrl+c'}
+KEYS = {'enter', 'esc', 'up', 'down', 'left', 'right', 'tab', *'123456789', 'y', 'n', 'ctrl+c', 'ctrl+k'}
 MAX_TEXT = 8000
 MAX_BODY = 64 * 1024
 MAX_ATTACH = 8 * 1024 * 1024                 # hc put 한도(terminal.put)
@@ -63,19 +67,55 @@ LAYOUT_TTL = 10
 LAYOUT_ERROR_TTL = 30       # 연결 안 된 기기는 30초 동안 다시 묻지 않는다
 REMOTE_LAYOUT_TIMEOUT = 3
 SCREEN_TTL = 2
-# 결과물 보기: 허용 확장자 → 종류. 그 밖의 확장자는 목록에도 안 넣고 열지도 않는다.
-FILE_KINDS = {'md': 'md', 'markdown': 'md', 'txt': 'text', 'log': 'text', 'json': 'text', 'csv': 'csv', 'tsv': 'csv',
-              'html': 'html', 'htm': 'html', 'png': 'image', 'jpg': 'image', 'jpeg': 'image', 'gif': 'image',
-              'webp': 'image', 'svg': 'image', 'pdf': 'pdf'}
-TEXT_EXT = {'md', 'markdown', 'txt', 'log', 'json', 'csv', 'tsv', 'html', 'htm', 'svg'}
-MAX_TEXT_FILE = 2 * 1024 * 1024
-MAX_BIN_FILE = 30 * 1024 * 1024
-SECRET_NAME = re.compile(r'key|secret|token|credential|password|\.pem|\.p12|id_rsa', re.I)
-SKIP_DIRS = {'.git', 'node_modules', '.venv', '__pycache__'}
+VIEW_TTL = 12 * 3600
+SHRINK_DIR = Path(os.environ.get('HERDR_CHAT_CACHE_DIR', Path.home() / 'Library/Caches/herdr-chat')) / 'shrink'
+# 보기 주소의 HTML: 고유 출처 샌드박스(앱 토큰·저장소에 못 닿음)는 그대로, 같은 폴더 파일과 흔한 CDN·글꼴만 불러온다.
+VIEW_CDNS = ('https://cdnjs.cloudflare.com https://cdn.jsdelivr.net https://unpkg.com https://cdn.tailwindcss.com '
+             'https://code.jquery.com https://esm.sh https://cdn.plot.ly https://d3js.org https://cdn.skypack.dev '
+             'https://ga.jspm.io https://fonts.googleapis.com https://fonts.gstatic.com')
+VIEW_CSP = ("sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads; default-src 'none'; "
+            f"script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: {VIEW_CDNS}; style-src 'self' 'unsafe-inline' {VIEW_CDNS}; "
+            f"font-src 'self' data: {VIEW_CDNS}; img-src 'self' data: blob: https:; media-src 'self' data: blob: https:; "
+            f"connect-src 'self' {VIEW_CDNS}; worker-src blob:; base-uri 'self'; form-action 'none'")
+# 보기 주소의 첫 화면: 파일을 칸 안에 띄우고, 다 받을 때까지 "받는 중 n / m MB" 를 보인다.
+# 분모(total)는 앱이 주소 뒤 #total=… 로 넘긴다. 받은 양은 서버가 센 값(.progress)을 0.5초마다 읽는다.
+VIEW_SHELL_CSP = ("sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads; "
+                  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; "
+                  "connect-src 'self'; frame-src 'self'")
+VIEW_SHELL = """<!doctype html><html lang="ko"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>{{TITLE}}</title>
+<style>html,body{margin:0;height:100%;background:#fff}iframe{display:block;border:0;width:100%;height:100%}
+#ov{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;
+background:#fff;color:#333;font:15px -apple-system,system-ui,sans-serif}
+.bar{width:70%;max-width:320px;height:6px;border-radius:3px;background:#e5e7eb;overflow:hidden}
+.bar i{display:block;height:100%;width:3%;background:#2563eb;transition:width .4s}
+.bar.ind i{width:30%;animation:ind 1.2s ease-in-out infinite}@keyframes ind{from{margin-left:-30%}to{margin-left:100%}}
+#s{color:#777;font-size:13px}</style>
+<div id="ov"><div id="t">받는 중…</div><div class="bar" id="b"><i></i></div><div id="s"></div></div>
+<iframe id="f" src="{{NAME}}" title="{{TITLE}}"
+ sandbox="allow-scripts allow-popups allow-popups-to-escape-sandbox allow-downloads"></iframe>
+<script>
+var total = +(location.hash.match(/total=(\\d+)/) || [])[1] || 0, lite = /lite=1/.test(location.hash);
+var done = false, b = document.getElementById('b');
+var mb = function (n) { return (n / 1048576).toFixed(n < 10485760 ? 1 : 0) + 'MB'; };
+if (!total) b.className = 'bar ind';
+function tick() {
+  if (done) return;
+  fetch('.progress', {cache: 'no-store'}).then(function (r) { return r.json(); }).then(function (d) {
+    if (done) return;
+    if (total) {
+      b.firstChild.style.width = Math.max(3, Math.min(99, d.sent * 100 / total)) + '%';
+      document.getElementById('t').textContent = lite  // 그림을 줄여 보내므로 실제 받는 양은 MB 보다 훨씬 적다
+        ? '받는 중 ' + Math.min(99, Math.round(d.sent * 100 / total)) + '% · 휴대폰용으로 줄인 그림'
+        : '받는 중 ' + mb(d.sent) + ' / ' + mb(total);
+    } else document.getElementById('t').textContent = '받는 중 ' + mb(d.sent);
+  }).catch(function () {}).then(function () { setTimeout(tick, 500); });
+}
+tick();
+document.getElementById('f').addEventListener('load', function () { done = true; document.getElementById('ov').remove(); });
+</script></html>"""
 SANDBOX_CSP = ("sandbox allow-scripts; default-src 'none'; img-src data: blob:; style-src 'unsafe-inline'; "
                "script-src 'unsafe-inline'; font-src data:")
-# 대화 속 경로: [x](/abs) 링크, 그리고 공백·따옴표·괄호로 끝나는 /abs·~/ 경로
-PATH_RE = re.compile(r'\]\((~?/[^)\s]+)\)|(?<![\w/.~:-])(~?/[^\s`\'"<>()\[\]{},;|*]+)')
 # 화면에 보일 기기 이름. 예: HERDR_CHAT_MACHINE_LABELS="local=iMac,macbook-pro=MacBook" (local 은 이 서버가 도는 컴퓨터)
 MACHINE_LABELS = {'local': '이 컴퓨터', **dict(
     kv.split('=', 1) for kv in os.environ.get('HERDR_CHAT_MACHINE_LABELS', '').split(',') if '=' in kv)}
@@ -111,34 +151,118 @@ def prompt_of(screen):
     실측(2026-11-15): Claude 'Do you want to proceed? ❯ 1. Yes …', Codex 'Would you like to run …? › 1. Yes, proceed (y) …'.
     두 쪽 모두 숫자 키 하나로 고른다. 선택형 질문(AskUserQuestion: Type something 등)은 따로 다루므로 뺀다."""
     lines = [ln.rstrip() for ln in screen.splitlines()]
+    sub = subagent_prompt(lines) or cursor_prompt(lines)
+    if sub:
+        return sub
     end = len(lines)
     while end and not OPTION_LINE.match(lines[end - 1]):  # 아래 안내 줄(Esc to cancel 등)은 건너뜀
         end -= 1
         if len(lines) - end > 6:
             return None
-    start = end
-    while start and (OPTION_LINE.match(lines[start - 1]) or (lines[start - 1].startswith('     ') and lines[start - 1].strip())):
+    # 위로 올라가며 선택지를 모은다. 1번을 만나기 전까지는 선택지가 줄바꿈된 줄(왼쪽 끝에서 시작하기도 함,
+    # 실측 2026-11-28 Antigravity 1.5.18 좁은 화면 "2. … start with" ↵ "'python3 - <<'EOF''")도 선택지에 붙인다.
+    start, lowest, loose = end, None, 0
+    while start:
+        ln = lines[start - 1]
+        m = OPTION_LINE.match(ln)
+        if m:
+            lowest, loose = int(m.group(1)), 0
+        elif ln.strip() and (ln.startswith('     ') or (lowest not in (None, 1) and loose < 2)):
+            loose += 1
+        else:
+            break
         start -= 1
+        if lowest == 1:
+            break
     opts = []
     for ln in lines[start:end]:
         m = OPTION_LINE.match(ln)
         if m:
             opts.append({'n': int(m.group(1)), 'label': m.group(2).strip()})
+        elif opts and ln.strip():
+            opts[-1]['label'] += ' ' + ln.strip()
     if len(opts) < 2 or [o['n'] for o in opts] != list(range(1, len(opts) + 1)):
         return None
     if any('Type something' in o['label'] or o['label'].startswith('[') or 'Chat about this' in o['label'] for o in opts):
         return None
+    return {**ask_text(lines, start), 'options': opts}
+
+
+def ask_text(lines, start):
+    """선택지 바로 위(start 앞) 글에서 질문 한 줄과 나머지 설명을 뽑는다."""
     block = []
     for ln in reversed(lines[max(0, start - 18):start]):
-        if BOX_RULE.match(ln):
+        if BOX_RULE.match(ln) or ln.startswith(('● ', '○ ')):  # Antigravity 는 상자 없이 대화 줄 바로 아래에 묻는다
             break
         if ln.strip() and not RULE_LINE.match(ln):
             block.append(ln.strip().strip('│|').strip())
     block.reverse()
-    qi = max((i for i, ln in enumerate(block) if ln.endswith('?')), default=None)
-    question = block[qi] if qi is not None else (block[-1] if block else '')
+    qi = max((i for i, ln in enumerate(block) if ln.endswith('?')), default=len(block) - 1)  # '?' 없으면 맨 끝 줄
+    question = block[qi] if block else ''
     detail = '\n'.join(ln for i, ln in enumerate(block) if i != qi and not ln.startswith('• Running')).strip()
-    return {'question': question[:300], 'detail': detail[:2000], 'options': opts}
+    return {'question': question[:300], 'detail': detail[:2000]}
+
+
+CURSOR_FOOT = re.compile(r'enter to confirm', re.I)
+CURSOR_LINE = re.compile(r'^(\s*)[❯›]\s(\S.*?)\s*$')
+
+
+def cursor_prompt(lines):
+    """번호 없이 ❯ 를 화살표로 옮겨 고르는 창. 실측 2026-12-28 Claude computer-use 승인:
+    "❯ Deny, and tell Claude what to do differently" ↵ "  Allow for this session (1 app)" … "enter to confirm · esc to cancel".
+    선택지마다 지금 커서에서 그 줄까지 ↑/↓ 횟수 + Enter 를 keys 로 붙인다. 보내기 직전에 다시 읽어 같은 keys 인지 본다."""
+    n = len(lines)
+    f = next((i for i in range(n - 1, max(-1, n - 5), -1) if CURSOR_FOOT.search(lines[i])), None)
+    if f is None:
+        return None
+    end = f
+    while end and not lines[end - 1].strip() and f - end < 3:
+        end -= 1
+    start = end
+    while start and lines[start - 1].strip():
+        start -= 1
+    block = lines[start:end]
+    cur = [i for i, ln in enumerate(block) if CURSOR_LINE.match(ln)]
+    if len(cur) != 1 or any(OPTION_LINE.match(ln) for ln in block):
+        return None
+    m = CURSOR_LINE.match(block[cur[0]])
+    col = m.start(2)
+    rows = []  # 커서 줄과 글 시작 칸이 같은 줄만 선택지. 더 깊은 줄은 설명이라 건너뛴다.
+    for i, ln in enumerate(block):
+        ind = len(ln) - len(ln.lstrip())
+        if i == cur[0] or ind == col:
+            rows.append((i, m.group(2) if i == cur[0] else ln.strip()))
+        elif ind < col:
+            if i > cur[0]:
+                break
+            rows = []  # 선택지 묶음 위의 글이면 버리고 다시 센다
+    c = next((k for k, (i, _) in enumerate(rows) if i == cur[0]), None)
+    if c is None or len(rows) < 2:
+        return None
+    opts = [{'n': k + 1, 'label': r, 'keys': ['down' if k > c else 'up'] * abs(k - c) + ['enter']}
+            for k, (_, r) in enumerate(rows)]
+    return {**ask_text(lines, start), 'options': opts}
+SUB_ASK = re.compile(r'(\S+) needs approval for (\S+)')
+SUB_KEYS = re.compile(r'ctrl\+k approve')
+
+
+def subagent_prompt(lines):
+    """Antigravity 하위 에이전트의 승인 요청. 번호 선택지 없이 'ctrl+k approve · alt+j manage' 로만 묻는다
+    (실측 2026-12-11 Gemini 4 Neon: "image-generator needs approval for GenerateImage" ↵ "● GenerateImage(v14_hero…)").
+    맨 아래 20줄 안에 둘 다 있을 때만 본다."""
+    tail = lines[-20:]
+    k = next((i for i in range(len(tail) - 1, -1, -1) if SUB_KEYS.search(tail[i])), None)
+    if k is None:
+        return None
+    a = next((i for i in range(k, -1, -1) if SUB_ASK.search(tail[i])), None)
+    if a is None:
+        return None
+    clean = lambda ln: ln.strip().strip('│|▏▎┃').strip()
+    detail = '\n'.join(clean(ln) for ln in tail[a + 1:k] if clean(ln) and not RULE_LINE.match(clean(ln).lstrip('─')) and set(clean(ln)) - set('─'))
+    return {'question': clean(tail[a])[:300], 'detail': detail[:2000],
+            'options': [{'n': 1, 'label': '승인', 'key': 'ctrl+k'}]}
+
+
 PROMPT_LINE = re.compile(r'^\s*❯\s?(.*\S)\s*$')
 
 
@@ -194,6 +318,18 @@ def suggestion_of(screen):
     return None
 
 
+RULE_LINE = re.compile(r'^\s*─{10,}\s*$')
+EMPTY_INPUT = re.compile(r'^\s*[>❯›]\s*$')
+
+
+def idle_input(screen):
+    """화면 맨 아래에 빈 입력칸(─── / > / ───)이 떠 있으면 True. 승인·선택 창은 이 칸 자리를 차지하고 뜬다.
+    실측(2026-12-11 Antigravity): 답을 마치고 입력을 기다리는데 herdr 는 'Approve plan'(blocked)이라 했다."""
+    lines = [ln for ln in screen.splitlines() if ln.strip()][-6:]
+    return any(RULE_LINE.match(a) and EMPTY_INPUT.match(b) and RULE_LINE.match(c)
+               for a, b, c in zip(lines, lines[1:], lines[2:]))
+
+
 def _asking(msgs, before):
     # 최신 페이지의 마지막 메시지가 아직 답하지 않은 선택형 질문이면(Claude AskUserQuestion·Codex request_user_input)
     # 화면이 답할 칸을 띄운다. herdr 가 blocked 를 못 받는 세션(t8d 처럼 셸로 보이는 Claude)도 있다.
@@ -227,77 +363,6 @@ def split_where(where):
     return space, (tab if sep else None)
 
 
-def safe_file(path):
-    """보여 줘도 되는 결과물이면 (실제 경로, 확장자) 아니면 None. 목록을 만들 때와 열 때 둘 다 거친다."""
-    home = os.path.realpath(FILES_ROOT)
-    real = os.path.realpath(os.path.expanduser(path))
-    if not real.startswith(home + os.sep):
-        return None
-    parts = Path(real).relative_to(home).parts
-    # 숨김(.ssh·.config·.claude·.env…)과 비밀 같은 이름은 경로 어느 칸에 있어도 막는다.
-    if any(p.startswith('.') or SECRET_NAME.search(p) for p in parts):
-        return None
-    ext = Path(real).suffix.lower().lstrip('.')
-    if ext not in FILE_KINDS or not os.path.isfile(real):
-        return None
-    return real, ext
-
-
-URL_RE = re.compile(r'https?://[^\s<>"\'`()\[\]{}]+')
-
-
-def mentioned_links(msgs, limit=50):
-    """에이전트 답(최신이 먼저)에 나온 http(s) 링크. 도구 호출·사용자 글은 빼서 잡음을 줄인다."""
-    out, seen = [], set()
-    for m in msgs:
-        if m.get('role') != 'assistant':
-            continue
-        for u in URL_RE.findall(m.get('text') or ''):
-            u = u.rstrip('.,:;!?*_')
-            if u in seen or len(u) > 2000:
-                continue
-            seen.add(u)
-            out.append({'url': u, 'host': urlsplit(u).hostname or '', 'ts_ms': m.get('ts_ms')})
-            if len(out) >= limit:
-                return out
-    return out
-
-
-def mentioned_paths(texts):
-    """메시지 글자들(최신이 먼저)에서 실제 있는 파일 경로를 뽑는다."""
-    for text in texts:
-        for m in PATH_RE.finditer(text or ''):
-            cand = re.sub(r':\d+(:\d+)?$', '', (m.group(1) or m.group(2)).rstrip('.,:;!?)'))
-            # 경로 뒤에 붙은 조사('…/a.md를')는 끝 글자를 몇 개 떼어 보며 실제 파일을 찾는다.
-            for k in range(4):
-                c = cand[:len(cand) - k] if k else cand
-                if os.path.isfile(os.path.expanduser(c)):
-                    yield c
-                    break
-
-
-def recent_files(cwd, now, limit=50, max_scan=5000, budget=1.0):
-    """cwd 아래 24시간 안에 바뀐 파일, 최신순. 숨김·의존성 폴더는 건너뛰고 5000개·1초에서 멈춘다."""
-    found, scanned, deadline = [], 0, time.monotonic() + budget
-    for root, dirs, files in os.walk(cwd):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS and not d.startswith('.')]
-        for name in files:
-            scanned += 1
-            if scanned > max_scan or time.monotonic() > deadline:
-                break
-            p = os.path.join(root, name)
-            try:
-                m = os.lstat(p).st_mtime
-            except OSError:
-                continue
-            if now - m < 86400 and Path(name).suffix.lower().lstrip('.') in FILE_KINDS:
-                found.append((m, p))
-        else:
-            continue
-        break
-    return [p for _, p in sorted(found, reverse=True)[:limit]]
-
-
 def attach_name(name):
     """올린 파일 이름 정리: basename, 앞 '.' 제거, 허용 문자 밖은 _, 120자, 확장자 없으면 .bin."""
     name = re.split(r'[\\/]', name if isinstance(name, str) else '')[-1]
@@ -313,6 +378,36 @@ def attach_name(name):
 def status_of(facts):
     s = facts.get('status')
     return s.get('state') if isinstance(s, dict) else s
+
+
+_seen = {}  # address -> (status_ms, checked_at, status)
+
+
+def seen_status(addr, facts, s=None):
+    """herdr 상태. 단 blocked 인데 화면에 고를 것 없이 빈 입력칸만 있으면 'done'(idle_input 참고).
+    같은 상태(status_ms)는 10초 동안 다시 읽지 않는다. 다른 기기 터미널은 화면을 읽지 않고 그대로 둔다."""
+    s = s or status_of(facts)
+    if s != 'blocked' or '/' in addr:
+        return s
+    ms = facts.get('status_ms')
+    hit = _seen.get(addr)
+    if hit and hit[0] == ms and time.time() - hit[1] < 10:
+        return hit[2]
+    try:
+        text = hc_client.read(addr, 40).get('text', '')
+        out = 'done' if not prompt_of(text) and idle_input(text) else s
+    except HcError:
+        out = s
+    _seen[addr] = (ms, time.time(), out)
+    return out
+
+
+def limit_of(facts):
+    """herdr 상태가 오류이고 그 글이 사용 한도 알림이면 {"reset_ms"}. 목록·머리말이 '한도'로 따로 보인다."""
+    s = facts.get('status')
+    if not (transcripts and isinstance(s, dict) and s.get('state') == 'error'):
+        return None
+    return transcripts.limit_info(s.get('msg'), facts.get('status_ms'))
 
 
 class Hub:
@@ -396,8 +491,8 @@ class Hub:
             self._terminal(facts)
 
     def _terminal(self, facts, quiet=False):
-        payload = {'id': facts['address'], 'status': status_of(facts), 'turn': facts.get('turn'),
-                   'status_ms': facts.get('status_ms')}
+        payload = {'id': facts['address'], 'status': seen_status(facts['address'], facts), 'turn': facts.get('turn'),
+                   'status_ms': facts.get('status_ms'), 'limit': limit_of(facts)}
         prev = self.last_sent.get(payload['id'])
         if prev == payload:
             return
@@ -533,13 +628,23 @@ class Hub:
         # Codex 는 찾는 데 0.1~0.5초(ps)라 같은 pid 면 계속 재사용. Claude 는 1ms 이고 /clear 때
         # 같은 pid 로 새 기록 파일을 쓰므로 매번 다시 찾는다. 실패는 30초 뒤 다시(기록 파일이 늦게 생긴다).
         # opencode·Antigravity 는 /new 가 새 대화(행·파일)를 만들어 30초마다 다시 찾는다.
-        fresh = hit and hit[0] == pid and (hit[1].get('kind') == 'codex' or
+        # 'codex fork' 로 띄운 뒤 아직 말이 없는 스레드(how …+fork)는 원래 대화 사본을 보여 주므로, 말을 시작하면
+        # 포크 기록으로 넘어가게 30초마다 다시 찾는다.
+        fresh = hit and hit[0] == pid and (hit[1].get('kind') == 'codex' and not hit[1].get('how', '').endswith('+fork') or
                                            (hit[1].get('kind') != 'claude' and time.time() - hit[2] < 30)
                                            if hit[1] else time.time() - hit[2] < 30)
         if fresh:
             return hit[1]
         try:
             result = mapping.resolve(facts)
+            if result is None and '/' not in addr:  # 다른 기기 터미널은 resolve_remote 가 맡는다
+                # 이벤트로 받은 정보는 터미널이 생길 때(zsh 가 agy 를 exec 하기 전)의 foreground 에 머문다.
+                # 실측(t1dg, 2026-12-11): `zsh -lc "… exec agy"` 로 띄운 Antigravity 가 계속 화면 대체로 보였다.
+                fresh_facts = hc_client.get(addr)
+                with self.lock:
+                    self.facts[addr] = {**self.facts.get(addr, {}), **fresh_facts, 'address': addr}
+                pid = pid_of(fresh_facts)
+                result = mapping.resolve(fresh_facts)
         except Exception:  # noqa: BLE001 - 짝짓기 실패는 화면 대체로 처리
             result = None
         with self.lock:
@@ -583,6 +688,49 @@ def build_layout(doc, machine='local'):
     return spaces, docs
 
 
+FONT_URI = re.compile(rb'data:(?:font/(?:otf|ttf|sfnt|woff)|application/(?:x-font-ttf|x-font-otf|font-sfnt|vnd\.ms-opentype))'
+                      rb';base64,([A-Za-z0-9+/=]+)(["\']?\)\s*format\(["\']?(?:opentype|truetype|woff)["\']?\))?')
+
+
+def slim_fonts(data):
+    """HTML 에 통째로 박힌 글꼴을 이 HTML 에 나오는 글자만 남긴 WOFF2 로 바꾼다(휴대폰용). 못 하면 None.
+
+    실측(2026-12-07): 웨비나 발표의 글꼴 4개 5.7MB -> 0.36MB, 약 6초. 글자는 HTML 원문(스크립트 포함)에서 모으므로
+    스크립트가 새로 만드는 드문 글자는 기기 기본 글꼴로 보일 수 있다. 원본은 '원본 그림으로 보기'로 본다.
+    """
+    try:
+        import io
+        from fontTools import subset
+        from fontTools.ttLib import TTFont
+    except ImportError:
+        return None
+    if not FONT_URI.search(data):
+        return None
+    text = html.unescape(re.sub(r'data:[^"\')\s]+', '', data.decode('utf-8', 'replace')))
+    unicodes = {ord(c) for c in text} | set(range(32, 127)) | {0xA0, 0x2026, 0x2014, 0x2013, 0x2018, 0x2019, 0x201C, 0x201D}
+
+    def one(m):
+        try:
+            font = TTFont(io.BytesIO(base64.b64decode(m.group(1))))
+            opt = subset.Options()
+            opt.flavor, opt.layout_features, opt.name_IDs, opt.notdef_outline = 'woff2', ['*'], ['*'], True
+            sub = subset.Subsetter(opt)
+            sub.populate(unicodes=unicodes)
+            sub.subset(font)
+            out = io.BytesIO()
+            font.flavor = 'woff2'
+            font.save(out)
+        except Exception:  # noqa: BLE001 - 못 바꾼 글꼴은 그대로 둔다
+            return m.group(0)
+        tail = b'") format("woff2")' if m.group(2) else b''
+        if m.group(2) and not m.group(2).startswith((b'"', b"'")):
+            tail = b') format("woff2")'
+        return b'data:font/woff2;base64,' + base64.b64encode(out.getvalue()) + tail
+
+    slim = FONT_URI.sub(one, data)
+    return slim if len(slim) < len(data) else None
+
+
 class App:
     def __init__(self):
         self.token = load_token()
@@ -590,6 +738,8 @@ class App:
         self._layouts = {}       # 기기 -> (만료 시각, 기기 항목, docs)
         self._layout_lock = threading.Lock()
         self._msg_cache = {}     # (id, 기록 파일, mtime, before, limit) -> 응답
+        self._sent = {}          # etag -> 보낸 messages (바뀐 부분만 보내기용, 최근 SENT_MAX 개)
+        self._sent_lock = threading.Lock()
         self._screens = {}       # (id, lines) -> (읽은 시각, 글자)
         self._codex_modes = {}   # id -> 이 서버가 마지막으로 바꾼 Codex 모드 id
         self._fg_checked = {}    # id -> 앞 프로그램을 마지막으로 새로 확인한 시각(셸로 보이는 터미널만)
@@ -598,7 +748,13 @@ class App:
         self.pusher = push.Pusher(CONFIG_DIR, on_result=lambda tid, code: audit(tid, 'push', 0, code)) if push else None
         self._ls = (0.0, [])
         self._ls_lock = threading.Lock()
-        self._files = {}         # file_id -> 실제 경로. /files 목록이 발급한 것만 연다.
+        self._files = {}         # file_id -> (기기, 실제 경로). /files 목록이 발급한 것만 연다.
+        self._views = {}         # 보기 열쇠 -> (기기, 실제 경로, 만료 시각)
+        self._views_lock = threading.Lock()
+        self._view_sent = {}     # 보기 열쇠 -> 보낸 바이트(원본 크기 기준). 받는 중 표시용
+        self._shrink_slots = threading.Semaphore(4)
+        self._slim_lock = threading.Lock()
+        self._slim_busy = {}     # 내용 해시 -> 잠금(같은 HTML 을 두 번 줄이지 않게)
         self._viewers = {}       # 브라우저 터미널 id -> cdp.Viewer (보는 동안만)
         self._viewers_lock = threading.Lock()
         self._chrome_conn = None  # 평소 Chrome 과의 연결 하나(승인은 연결마다라 계속 붙들어 둔다)
@@ -677,68 +833,195 @@ class App:
 
     def files(self, tid):
         t = self.find(tid)
-        if '/' in tid:  # ponytail: 다른 기기 파일은 아직 없음(hc file read --on 로 확장). 링크만 준다.
-            try:
-                resp = self._remote_messages(tid, None, 500) if t.get('agent') not in SHELLS and remote else None
-            except HcError:
-                resp = None
-            return {'files': [], 'links': mentioned_links(list(reversed((resp or {}).get('messages') or [])))}
         facts = self.hub.facts_for(tid)
         cwd = (facts.get('foreground') or {}).get('cwd') or facts.get('cwd') or t.get('cwd')
-        picked, msgs = [], []
-        r = self.hub.resolve(tid, facts) if t.get('agent') not in SHELLS and transcripts else None
-        if r:
-            try:
-                msgs, _ = transcripts.read_messages(r['kind'], r['path'], limit=500)
-            except Exception:  # noqa: BLE001 - 기록을 못 읽으면 recent 만
-                msgs = []
-            texts = [m.get('text', '') + ' ' + ((m.get('tool') or {}).get('summary') or '') for m in reversed(msgs)]
-            picked += [(p, 'mentioned') for p in mentioned_paths(texts)]
-        if cwd and os.path.isdir(cwd):
-            picked += [(p, 'recent') for p in recent_files(cwd, time.time())]
-        out, seen = [], set()
-        for p, source in picked:
-            ok = safe_file(p)
-            if not ok or ok[0] in seen or len(out) >= 150:
-                continue
-            real, ext = ok
-            seen.add(real)
-            st = os.stat(real)
-            file_id = hashlib.sha256(real.encode('utf-8', 'replace')).hexdigest()[:20]
+        chat = t.get('agent') not in SHELLS
+        if '/' in tid:  # 다른 기기: 그 기기에서 filescan 을 그대로 돌린다(기록도 그 기기에서 읽음)
+            machine = tid.rpartition('/')[0]
+            r = self.hub.resolve_remote(machine, {tid: facts}).get(tid) if chat and remote else None
+            got = remote.call(machine, 'files', kind=r and r['kind'], path=r and r['path'], cwd=cwd) if remote else {}
+        else:
+            msgs = []
+            r = self.hub.resolve(tid, facts) if chat and transcripts else None
+            if r:
+                try:
+                    msgs, _ = transcripts.read_messages(r['kind'], r['path'], limit=500)
+                except Exception:  # noqa: BLE001 - 기록을 못 읽으면 recent 만
+                    msgs = []
+            machine = 'local'
+            got = filescan.list_files(list(reversed(msgs)), cwd)
+        out = []
+        for f in got.get('files') or []:
+            real = f.pop('real')
+            f['file_id'] = hashlib.sha256((machine + ':' + real).encode('utf-8', 'replace')).hexdigest()[:20]
             if len(self._files) > 5000:
                 self._files.clear()
-            self._files[file_id] = real
-            base = os.path.realpath(cwd) if cwd else ''
-            rel = os.path.relpath(real, base) if base and real.startswith(base + os.sep) \
-                else '~/' + os.path.relpath(real, os.path.realpath(FILES_ROOT))
-            out.append({'file_id': file_id, 'name': os.path.basename(real), 'rel': rel, 'kind': FILE_KINDS[ext],
-                        'size': st.st_size, 'mtime_ms': int(st.st_mtime * 1000), 'source': source})
-        return {'files': out, 'links': mentioned_links(list(reversed(msgs)))}
+            self._files[f['file_id']] = (machine, real)
+            out.append(f)
+        return {'files': out, 'links': got.get('links') or []}
+
+    def _read(self, machine, real, exts=None):
+        """(내용, 확장자). 다른 기기 파일은 그 기기에서 같은 검사를 거쳐 읽는다."""
+        if machine == 'local':
+            try:
+                return filescan.read_file(real, exts)
+            except FileError as e:
+                raise HcError(e.code, e.message, e.status) from None
+        got = remote.fetch(machine, 'read', path=real, exts=sorted(exts) if exts else None)
+        if got.get('error'):
+            raise HcError(got['error'], got.get('message') or '열 수 없는 파일입니다.', got.get('status') or 403)
+        return got['data'], got['ext']
 
     def file(self, file_id):
-        real = self._files.get(file_id) if re.fullmatch(r'[0-9a-f]{20}', file_id) else None
-        if not real:
+        entry = self._files.get(file_id) if re.fullmatch(r'[0-9a-f]{20}', file_id) else None
+        if not entry:
             raise HcError('file_not_found', '그 파일이 없습니다. 목록을 다시 받아 주세요.', 404)
-        ok = safe_file(real)
-        # 목록을 만든 뒤 링크로 바꿔치기했으면 실제 경로가 달라진다.
-        if not ok or ok[0] != real:
-            raise HcError('file_not_allowed', '열 수 없는 파일입니다.', 403)
-        ext = ok[1]
-        limit = MAX_TEXT_FILE if ext in TEXT_EXT else MAX_BIN_FILE
+        return self._read(*entry)
+
+    # --- 보기 주소: /v/<열쇠>/<이름> 은 토큰 없이 열린다(새 탭·다른 브라우저에서도). 열쇠는 목록을 받은
+    # 화면만 받고, 그 파일과 (HTML 이면) 같은 폴더의 그림·CSS·JS 만 VIEW_TTL 동안 연다. ---
+    def view_link(self, file_id, compact=False):
+        entry = self._files.get(file_id) if re.fullmatch(r'[0-9a-f]{20}', file_id) else None
+        if not entry:
+            raise HcError('file_not_found', '그 파일이 없습니다. 목록을 다시 받아 주세요.', 404)
+        machine, real = entry
+        total = light = None
+        if Path(real).suffix.lower() in ('.html', '.htm'):
+            try:
+                if machine == 'local':
+                    total, light = filescan.page_weight(real)
+                else:
+                    w = remote.call(machine, 'weight', page=real)
+                    total, light = w['total'], w.get('light')
+            except (HcError, KeyError, TypeError, ValueError):
+                total = light = None
+        elif machine == 'local':
+            total = light = os.path.getsize(real)
+        now = time.time()
+        # 열쇠는 (기기, 파일, 휴대폰용 여부, 주) 로 정해진다: 같은 파일을 다시 열면 같은 주소라 휴대폰이 받아 둔
+        # 것을 그대로 쓴다(서버를 다시 켜도 같다). 토큰으로 서명해 짐작할 수 없고, 토큰을 바꾸거나 주가 바뀌면 달라진다.
+        # 앱 안 칸과 새 탭도 같은 주소를 써서 두 번 받지 않는다. compact 면 원본용 열쇠도 같이 준다.
+        week = int(now // (7 * 86400))
+        modes = [compact] + ([False] if compact else [])
+        keys = [hmac.new(self.token.encode(), f'{machine}\0{real}\0{int(m)}\0{week}'.encode(),
+                         hashlib.sha256).hexdigest()[:32] for m in modes]
+        with self._views_lock:
+            for k in [k for k, v in self._views.items() if v[2] < now]:
+                del self._views[k]
+                self._view_sent.pop(k, None)
+            for k, mode in zip(keys, modes):
+                self._views[k] = (machine, real, now + VIEW_TTL, mode)
+                self._view_sent.setdefault(k, 0)
+        name = quote(os.path.basename(real))
+        # frame·tab 은 받는 중 표시를 먼저 띄우는 작은 화면(/v/<열쇠>/)이다. url 은 파일 자체.
+        out = {'url': f'/v/{keys[0]}/{name}', 'frame': f'/v/{keys[0]}/', 'tab': f'/v/{keys[0]}/', 'total': total,
+               'compact': compact, 'light': light if compact else total}
+        if compact:
+            out.update(full_frame=f'/v/{keys[1]}/', full_tab=f'/v/{keys[1]}/')
+            if machine == 'local' and Path(real).suffix.lower() in ('.html', '.htm'):
+                # 글꼴 줄이기는 수 초 걸려서, 화면이 열기 전에 미리 시작한다.
+                threading.Thread(target=self._prewarm, args=(real,), daemon=True).start()
+        return out
+
+    def _prewarm(self, real):
         try:
-            fd = os.open(real, os.O_RDONLY | os.O_NOFOLLOW)
-        except FileNotFoundError:
-            raise HcError('file_not_found', '파일이 없습니다.', 404) from None
-        except OSError:
-            raise HcError('file_not_allowed', '열 수 없는 파일입니다.', 403) from None
-        with os.fdopen(fd, 'rb') as f:
-            st = os.fstat(f.fileno())
-            if not stat.S_ISREG(st.st_mode):
-                raise HcError('file_not_allowed', '열 수 없는 파일입니다.', 403)
-            data = f.read(limit + 1)
-        if len(data) > limit:
-            raise HcError('file_too_large', f'{limit // (1024 * 1024)}MB 보다 큰 파일은 열 수 없습니다.', 413)
-        return data, ext
+            self.slim_html(filescan.read_file(real)[0])
+        except Exception:  # noqa: BLE001 - 실제 요청 때 다시 해 본다
+            pass
+
+    def slim_html(self, data):
+        """휴대폰용 HTML(글꼴 줄임). 같은 내용은 한 번만 만들고 캐시에서 준다. 못 하면 None."""
+        h = hashlib.sha1(data).hexdigest()[:24]
+        out = SHRINK_DIR / (h + '.html')
+        with self._slim_lock:
+            lock = self._slim_busy.setdefault(h, threading.Lock())
+        with lock:  # 미리 만들기와 실제 요청이 겹치면 한쪽이 끝나길 기다린다
+            if out.exists():
+                small = out.read_bytes()
+                return small if small else None
+            small = slim_fonts(data)
+            SHRINK_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_suffix('.tmp')
+            tmp.write_bytes(small or b'')  # 빈 파일 = 줄일 것 없음(다시 시도하지 않음)
+            os.replace(tmp, out)
+            return small
+
+    def view_compact(self, key):
+        with self._views_lock:
+            v = self._views.get(key)
+        return bool(v and v[3])
+
+    def shrink(self, data):
+        """휴대폰용 그림: 가로 1000px 이하 WebP(품질 72). 실패하면 None(원본을 보낸다). 결과는 캐시에 둔다.
+
+        실측(2026-12-07): 발표 그림 15장 PNG 20MB -> 0.58MB, 장당 약 0.1초.
+        """
+        cwebp = shutil.which('cwebp')
+        if not cwebp:
+            return None
+        h = hashlib.sha1(data).hexdigest()[:24]
+        out = SHRINK_DIR / (h + '.webp')
+        if out.exists():
+            return out.read_bytes()
+        with self._shrink_slots:  # 그림 30장이 한꺼번에 와도 동시에 4개만
+            if out.exists():
+                return out.read_bytes()
+            SHRINK_DIR.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory() as d:
+                src, dst = os.path.join(d, 'in'), os.path.join(d, 'out.webp')
+                with open(src, 'wb') as f:
+                    f.write(data)
+                try:
+                    w = subprocess.run(['sips', '-g', 'pixelWidth', src], capture_output=True, text=True, timeout=20)
+                    m = re.search(r'pixelWidth:\s*(\d+)', w.stdout)
+                    size = ['-resize', '1000', '0'] if m and int(m.group(1)) > 1000 else []
+                    r = subprocess.run([cwebp, '-quiet', '-q', '72', *size, '-metadata', 'none', src, '-o', dst],
+                                       capture_output=True, timeout=60)
+                except (OSError, subprocess.TimeoutExpired):
+                    return None
+                if r.returncode or not os.path.exists(dst):
+                    return None
+                small = Path(dst).read_bytes()
+            if len(small) >= len(data):
+                return None
+            tmp = out.with_suffix('.tmp')
+            tmp.write_bytes(small)
+            os.replace(tmp, out)
+            return small
+
+    def view_sent(self, key, n):
+        with self._views_lock:
+            if key in self._view_sent:
+                self._view_sent[key] += n
+
+    def view_progress(self, key):
+        with self._views_lock:
+            v = self._views.get(key) if re.fullmatch(r'[0-9a-f]{32}', key) else None
+            sent = self._view_sent.get(key, 0)
+        if not v or v[2] < time.time():
+            raise HcError('view_expired', '보기 주소가 만료됐습니다. 앱에서 파일을 다시 열어 주세요.', 404)
+        return v, sent
+
+    def view(self, key, rel):
+        with self._views_lock:
+            v = self._views.get(key) if re.fullmatch(r'[0-9a-f]{32}', key) else None
+        if not v or v[2] < time.time():
+            raise HcError('view_expired', '보기 주소가 만료됐습니다. 앱에서 파일을 다시 열어 주세요.', 404)
+        machine, page = v[0], v[1]
+        if rel == os.path.basename(page):
+            return self._read(machine, page)
+        if Path(page).suffix.lower() not in ('.html', '.htm'):
+            raise HcError('file_not_allowed', '열 수 없는 파일입니다.', 403)
+        try:
+            real = filescan.view_path(page, rel) if machine == 'local' else None
+        except FileError as e:
+            raise HcError(e.code, e.message, e.status) from None
+        if machine != 'local':  # 경로 계산은 그 기기의 홈 기준이라 그 기기에서 한다
+            got = remote.fetch(machine, 'view', page=page, rel=rel)
+            if got.get('error'):
+                raise HcError(got['error'], got.get('message') or '열 수 없는 파일입니다.', got.get('status') or 403)
+            return got['data'], got['ext']
+        return self._read('local', real, filescan.VIEW_EXT)
 
     def attach(self, tid, body):
         name, size = attach_name(body.get('name')), 0
@@ -1010,8 +1293,9 @@ class App:
             out.append({'id': addr, 'machine': machine or 'local', 'agent': agent, 'where': t.get('where'),
                         'space_id': labels.get('herdr.space'), 'tab_id': labels.get('herdr.tab'),
                         'space': space, 'tab': tab,
-                        'title': facts.get('title') or None, 'status': t.get('status') or status_of(facts),
-                        'turn': t.get('turn'), 'status_ms': facts.get('status_ms'), 'chat': chat,
+                        'title': facts.get('title') or None,
+                        'status': seen_status(addr, facts, t.get('status')),
+                        'turn': t.get('turn'), 'status_ms': facts.get('status_ms'), 'limit': limit_of(facts), 'chat': chat,
                         'writable': agent not in SHELLS})
         return {'terminals': out}
 
@@ -1189,9 +1473,12 @@ class App:
 
     def prompt(self, tid):
         t = self.find(tid)
-        if t.get('agent') in SHELLS:
+        # 답을 기다릴 때만 본다. 끝난 답의 번호 목록(1. … 2. …)을 승인 창으로 잘못 읽지 않게.
+        if t.get('agent') in SHELLS or status_of(t) not in ('blocked', None):
             return {'prompt': None}
-        return {'prompt': prompt_of(hc_client.read(tid, 40).get('text', ''))}
+        text = hc_client.read(tid, 40).get('text', '')
+        p = prompt_of(text)
+        return {'prompt': p, 'idle': not p and idle_input(text)}
 
     def suggest(self, tid):
         """Claude Code 가 입력칸에 흐리게 띄우는 '다음에 보낼 말' 추천. 화면 글자에서 읽는다(색 정보가 없어 사람이
@@ -1333,12 +1620,25 @@ class App:
                 chars = len(text)
                 if chars > MAX_TEXT:
                     raise HcError('text_too_long', f'{MAX_TEXT}자까지 보낼 수 있습니다.', 400)
-                hc_client.send(tid, text)
+                # herdr 가 blocked 라고 하면 hc send 가 거절한다. 화면에 고를 것 없이 빈 입력칸만 있으면(가짜 대기,
+                # 실측 2026-12-11 Antigravity 'Approve plan') 보내기 직전 화면을 다시 보고 --force 로 입력한다.
+                force = False
+                if status_of(t) == 'blocked' and '/' not in tid:
+                    screen = hc_client.read(tid, 40).get('text', '')
+                    force = not prompt_of(screen) and idle_input(screen)
+                hc_client.send(tid, text, force=force)
             elif kind == 'keys':
                 keys = body.get('keys')
                 if not isinstance(keys, list) or not 0 < len(keys) <= 20 or not all(k in KEYS for k in keys):
                     raise HcError('bad_keys', '허용되지 않은 키입니다.', 400)
                 chars = len(keys)
+                if body.get('prompt') is True:
+                    # 승인 창 버튼에서 온 숫자: 그새 창이 닫혔으면 숫자가 입력칸에 글자로 들어가 다음 메시지에
+                    # 섞인다(실측 2026-12-11 Antigravity, 메시지 끝에 '3'). 보내기 직전에 창이 아직 있는지 본다.
+                    p = prompt_of(hc_client.read(tid, 40).get('text', ''))
+                    ok = {tuple(o.get('keys') or [o.get('key') or str(o['n'])]) for o in p['options']} if p else set()
+                    if tuple(keys) not in ok:
+                        raise HcError('prompt_gone', '승인 창이 이미 넘어갔습니다. 보내지 않았습니다.', 409)
                 hc_client.keys(tid, keys)
             else:
                 hc_client.interrupt(tid)
@@ -1351,6 +1651,39 @@ class App:
         return {'ok': True}
 
 
+SENT_MAX = 400
+GZIP_MIN = 1024
+GZIP_TYPES = ('application/json', 'text/', 'application/javascript', 'image/svg')
+
+
+def delta_messages(store, lock, resp, known):
+    """최신 페이지에 etag 를 붙이고, 화면이 가진 페이지(known)와 겹치는 앞부분은 빼고 보낸다.
+
+    돌려주는 delta = {base, drop, keep}: 화면은 base 페이지의 messages[drop:drop+keep] 뒤에 이 messages 를 붙인다.
+    """
+    msgs = resp.get('messages') or []
+    etag = hashlib.sha1(json.dumps(msgs, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
+    with lock:
+        old = store.get(known) if known else None
+        store.pop(etag, None)
+        store[etag] = msgs  # dict 는 넣은 순서를 지키므로 맨 앞이 가장 오래된 것
+        while len(store) > SENT_MAX:
+            store.pop(next(iter(store)))
+    out = {**resp, 'etag': etag}
+    if old is None or not msgs:
+        return out
+    first = msgs[0].get('id')
+    drop = next((i for i, m in enumerate(old) if m.get('id') == first), None)
+    if drop is None:
+        return out
+    keep = 0
+    while keep < len(msgs) and drop + keep < len(old) and old[drop + keep] == msgs[keep]:
+        keep += 1
+    out['messages'] = msgs[keep:]
+    out['delta'] = {'base': known, 'drop': drop, 'keep': keep}
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     app = None  # make_server 가 채운다
     protocol_version = 'HTTP/1.1'
@@ -1359,11 +1692,22 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     # --- 응답 도우미 ---
-    def _send(self, status, body, ctype='application/json; charset=utf-8', extra=None):
+    def _send(self, status, body, ctype='application/json; charset=utf-8', extra=None, progress=None, count=None):
+        # 휴대폰 데이터를 아끼려고 글자 응답은 gzip 으로 보낸다(대화 1/3, 목록 1/7 크기).
+        orig = count or len(body)
+        zipped = (len(body) >= GZIP_MIN and ctype.startswith(GZIP_TYPES)
+                  and 'gzip' in self.headers.get('Accept-Encoding', ''))
+        if zipped:
+            body = gzip.compress(body, 6)
         self.send_response(status)
         self.send_header('Content-Type', ctype)
+        if zipped:
+            self.send_header('Content-Encoding', 'gzip')
+        if ctype.startswith(GZIP_TYPES):
+            self.send_header('Vary', 'Accept-Encoding')
         self.send_header('Content-Length', str(len(body)))
-        self.send_header('Cache-Control', 'no-store')
+        if 'Cache-Control' not in (extra or {}):
+            self.send_header('Cache-Control', 'no-store')
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         if 'Content-Security-Policy' not in (extra or {}):
@@ -1372,8 +1716,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header(k, v)
         self._timing()
         self.end_headers()
-        if self.command != 'HEAD':
+        if self.command == 'HEAD':
+            return
+        if not progress:
             self.wfile.write(body)
+            return
+        # 받는 중 표시: 64KB 씩 보내며 원본 크기 기준으로 센다(압축했어도 분모와 맞게).
+        step, done = 65536, 0
+        for i in range(0, len(body), step):
+            chunk = body[i:i + step]
+            self.wfile.write(chunk)
+            n = round((i + len(chunk)) * orig / max(1, len(body)))
+            progress(n - done)
+            done = n
 
     def _timing(self):
         if self.path.startswith('/api/') and hasattr(self, '_t0'):
@@ -1404,6 +1759,8 @@ class Handler(BaseHTTPRequestHandler):
         self._t0 = time.perf_counter()
         url = urlsplit(self.path)
         path = unquote(url.path)
+        if path.startswith('/v/'):  # 보기 주소: 열쇠가 곧 허락이라 토큰을 보지 않는다
+            return self._view(path[3:])
         if not path.startswith('/api/'):
             return self._static(path)
         if not self._authed():
@@ -1437,6 +1794,8 @@ class Handler(BaseHTTPRequestHandler):
     def _route(self, method, path, q, body):
         app = self.app
         try:
+            if method == 'GET' and path.startswith('/api/files/') and path.endswith('/view'):
+                return self._json(200, app.view_link(path[len('/api/files/'):-len('/view')], q.get('compact') == '1'))
             if method == 'GET' and path.startswith('/api/files/'):
                 return self._file(path[len('/api/files/'):])
             if method == 'GET' and path == '/api/push/key':
@@ -1470,7 +1829,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._error(404, 'not_found', '없는 주소입니다.')
             if method == 'GET' and action == 'messages':
                 limit = max(1, min(200, int(q.get('limit') or 50)))
-                return self._json(200, app.messages(tid, q.get('before') or None, limit))
+                before = q.get('before') or None
+                resp = app.messages(tid, before, limit)
+                if before is None and resp.get('source') == 'transcript':
+                    resp = delta_messages(app._sent, app._sent_lock, resp, q.get('known'))
+                return self._json(200, resp)
             if method == 'GET' and action == 'browser':
                 img, url, title, view = app.browser_png(tid, q.get('w') and float(q['w']), q.get('h') and float(q['h']))
                 return self._send(200, img, 'image/jpeg', {'X-Page-Url': quote(url, safe=':/?&=#%'),
@@ -1506,13 +1869,91 @@ class Handler(BaseHTTPRequestHandler):
 
     def _file(self, file_id):
         data, ext = self.app.file(file_id)
+        self._send_file(data, ext, SANDBOX_CSP)
+
+    def _view(self, rest):
+        key, _, rel = rest.partition('/')
+        if rel in ('', '.progress'):
+            return self._view_shell(key, rel)
+        status, size, ext = 200, 0, Path(rel).suffix.lower().lstrip('.')[:8]
+        try:
+            try:
+                data, ext = self.app.view(key, rel)
+            except HcError as e:
+                status = e.status
+                return self._view_error(e.status, e.message)
+            except Exception:  # noqa: BLE001
+                status = 500
+                return self._view_error(500, '서버 내부 오류입니다.')
+            size = orig = len(data)
+            compact = self.app.view_compact(key)
+            # 받아 둔 것이 그대로면 304(본문 없음): 다시 열 때 바뀐 파일만 새로 받는다.
+            etag = '"%s%s"' % (hashlib.sha1(data).hexdigest()[:20], '-c' if compact else '')
+            cache = {'ETag': etag, 'Cache-Control': 'private, no-cache'}
+            if etag in [t.strip() for t in self.headers.get('If-None-Match', '').split(',')]:
+                status, size = 304, 0
+                self.app.view_sent(key, orig)  # 받는 중 표시에는 받은 것으로 센다
+                self.send_response(304)
+                for k, v in cache.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                return
+            if ext in filescan.SHRINK_EXT and orig > 100000 and compact:
+                small = self.app.shrink(data)
+                if small:
+                    data, ext, size = small, 'webp', len(small)
+            elif ext in ('html', 'htm') and orig > 200000 and compact:
+                small = self.app.slim_html(data)
+                if small:
+                    data, size = small, len(small)
+            # 받는 중 표시의 분모가 원본 합이라, 줄여 보낸 그림도 원본 크기만큼 센다.
+            self._send_file(data, ext, VIEW_CSP, progress=lambda n: self.app.view_sent(key, n), count=orig, cache=cache)
+        except OSError:
+            status = 'aborted'  # 받는 쪽이 도중에 끊음
+            raise
+        finally:
+            # 휴대폰에서 안 보일 때 원인을 가르려고 남긴다. 열쇠·경로·내용은 남기지 않는다.
+            ua = self.headers.get('User-Agent', '')
+            dev = next((d for d in ('iPhone', 'iPad', 'Android', 'Macintosh') if d in ua), 'other')
+            line = json.dumps({'ts_ms': int(time.time() * 1000), 'status': status, 'ext': ext, 'bytes': size,
+                               'ms': int((time.perf_counter() - self._t0) * 1000), 'device': dev,
+                               'page': '/' not in rel, 'gzip': 'gzip' in self.headers.get('Accept-Encoding', ''),
+                               'dest': self.headers.get('Sec-Fetch-Dest', '')})
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            with open(LOG_DIR / 'view.jsonl', 'a', encoding='utf-8') as f:
+                f.write(line + '\n')
+
+    def _view_error(self, status, message):
+        # 새 탭에서 바로 보이는 화면이라 JSON 대신 짧은 안내 글을 보인다.
+        page = ('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
+                '<body style="font:17px -apple-system,sans-serif;padding:24px;color:#333">'
+                f'<p>{html.escape(message)}</p></body>').encode()
+        self._send(status, page, 'text/html; charset=utf-8', {'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'"})
+
+    def _view_shell(self, key, rel):
+        try:
+            v, sent = self.app.view_progress(key)
+            page = v[1]
+        except HcError as e:
+            return self._view_error(e.status, e.message)
+        if rel == '':  # 화면을 새로 열 때마다 받은 양을 0 부터 센다(같은 열쇠를 다시 쓰므로)
+            with self.app._views_lock:
+                self.app._view_sent[key] = 0
+        if rel == '.progress':  # 받는 중 화면(고유 출처)이 읽으므로 CORS 를 연다. 열쇠가 곧 허락이다.
+            return self._send(200, json.dumps({'sent': sent}).encode(), extra={'Access-Control-Allow-Origin': '*'})
+        name = os.path.basename(page)
+        body = VIEW_SHELL.replace('{{NAME}}', quote(name)).replace('{{TITLE}}', html.escape(name))
+        self._send(200, body.encode(), 'text/html; charset=utf-8', {'Content-Security-Policy': VIEW_SHELL_CSP})
+
+    def _send_file(self, data, ext, csp, progress=None, count=None, cache=None):
         ctype = {'md': 'text/markdown', 'markdown': 'text/markdown', 'log': 'text/plain', 'tsv': 'text/tab-separated-values',
-                 'json': 'application/json'}.get(ext) or mimetypes.guess_type('x.' + ext)[0] or 'application/octet-stream'
+                 'json': 'application/json', 'mjs': 'text/javascript', 'woff': 'font/woff', 'woff2': 'font/woff2',
+                 'geojson': 'application/geo+json', 'm4a': 'audio/mp4'}.get(ext) or mimetypes.guess_type('x.' + ext)[0] or 'application/octet-stream'
         if ext in TEXT_EXT:
             ctype += '; charset=utf-8'
         # html·svg 는 고유 출처 샌드박스로: 앱 토큰·쿠키·API 에 닿지 못한다.
-        extra = {'Content-Security-Policy': SANDBOX_CSP} if ext in ('html', 'htm', 'svg') else None
-        self._send(200, data, ctype, extra)
+        extra = {'Content-Security-Policy': csp} if ext in ('html', 'htm', 'svg') else {}
+        self._send(200, data, ctype, {**extra, **(cache or {})}, progress=progress, count=count)
 
     def _events(self):
         hub = self.app.hub

@@ -136,6 +136,9 @@ cd ~/herdr-chat && python3 -m venv .venv && .venv/bin/pip install cryptography
 
 Without it, everything else works and the bell shows that notifications are unavailable.
 
+Also optional (ask first): `.venv/bin/pip install fonttools brotli` and `brew install webp` let the server
+shrink fonts and images inside large HTML files for phones. Without them those files are sent unchanged.
+
 ## 7. Run at login
 
 Skip this step if step 3 found it already installed. Otherwise ask the user first. Then stop the

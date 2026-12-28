@@ -1,6 +1,6 @@
 // App shell only: network first (revalidated, never a stale HTTP-cache copy), cache as offline fallback.
-// /api/ and mock/ are never cached. Bump CACHE when shipping so old shells are dropped.
-const CACHE = 'herdr-chat-v33';
+// /api/, /v/ (file viewer) and mock/ are never cached. Bump CACHE when shipping so old shells are dropped.
+const CACHE = 'herdr-chat-v46';
 const SHELL = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {
@@ -23,7 +23,7 @@ const SHELL_WAIT = 3000;
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
-  if (url.pathname.startsWith('/api/') || url.pathname.includes('/mock/')) return;
+  if (url.pathname.startsWith('/api/') || url.pathname.startsWith('/v/') || url.pathname.includes('/mock/')) return;
   const req = e.request.mode === 'navigate'
     ? new Request(url.href, { cache: 'no-cache', credentials: 'same-origin' })
     : new Request(e.request, { cache: 'no-cache' });

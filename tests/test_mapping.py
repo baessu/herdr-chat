@@ -117,6 +117,26 @@ class Codex(Base):
         r = mapping.resolve(self.facts(20, ["codex", "--no-daemon"]))
         self.assertEqual(r, {"kind": "codex", "path": p, "thread_id": "new", "how": "logs"})
 
+    def test_fork_without_turns_reads_parent_until_fork_point(self):
+        # `codex fork <id>` 뒤 말이 없으면 포크 파일엔 설정 줄뿐이고 화면엔 원래 대화가 보인다.
+        parent = "01a20c96-2b62-73f3-91dd-2d6d92031c28"
+        pp = self.thread(parent, START - 999)
+        before = b'{"type":"response_item","n":1}\n'
+        Path(pp).write_bytes(before + b'{"type":"response_item","n":2}\n')  # 갈라진 뒤에 붙은 줄은 빼야 함
+        fork = "01a21090-6765-7773-abf2-647c16362eec"
+        fp = self.thread(fork, START + 3)
+        meta = {"type": "session_meta", "payload": {"id": fork, "history_base": {
+            "thread_id": parent, "end_ordinal_exclusive": 1, "end_byte_offset": len(before)}}}
+        Path(fp).write_text(json.dumps(meta) + "\n" + '{"type":"event_msg"}\n')
+        self.log(20, fork, START + 10)
+        r = mapping.resolve(self.facts(20, ["codex", "fork", "--no-daemon", parent]))
+        self.assertEqual((r["thread_id"], r["how"]), (fork, "logs+fork"))
+        self.assertEqual(Path(r["path"]).read_bytes(), before)
+        # 포크에서 말을 시작하면 포크 파일을 그대로 읽는다.
+        Path(fp).write_text(json.dumps(meta) + "\n" + '{"type":"response_item"}\n')
+        r = mapping.resolve(self.facts(20, ["codex", "fork", "--no-daemon", parent]))
+        self.assertEqual((r["path"], r["how"]), (fp, "logs"))
+
     def test_resume_arg(self):
         tid = "01a19ce7-9f1a-7090-a7df-af8f6bd8475b"
         p = self.thread(tid, START - 99999)
@@ -170,6 +190,47 @@ class Codex(Base):
         self.thread("gone", START + 1)
         os.remove(self.home / "rollout-gone.jsonl")
         self.assertIsNone(mapping.resolve(self.facts(20, ["codex"])))
+
+
+class Agy(Base):
+    """agy 는 실행마다 log/cli-<시작 시각>.log 에 pid 와 연 대화를 남긴다(실측 1.5.18)."""
+    def setUp(self):
+        super().setUp()
+        mapping._agy_logs.clear()
+        (self.home / ".gemini/antigravity-cli/log").mkdir(parents=True)
+        (self.home / ".gemini/antigravity-cli/conversations").mkdir(parents=True)
+
+    def conv(self, cid):
+        (self.home / f".gemini/antigravity-cli/conversations/{cid}.db").write_bytes(b"")
+
+    def logfile(self, start, pid, convs):
+        import time
+        name = time.strftime("cli-%Y%m%d_%H%M%S.log", time.localtime(start))
+        lines = [f"I1127 server.go:2787] Starting language server process with pid {pid}"]
+        lines += [f"I1127 server.go:1269] Created conversation {c} (backend=X)" for c in convs]
+        path = self.home / ".gemini/antigravity-cli/log" / name
+        path.write_text("\n".join(lines) + "\n")
+        return path
+
+    def test_same_folder_one_second_apart_and_new(self):
+        a, b, c = ("aaaaaaaa-0000-0000-0000-00000000000%d" % i for i in (1, 2, 3))
+        for x in (a, b, c):
+            self.conv(x)
+        self.procs = {11: ("agy", START), 12: ("agy", START + 1)}
+        self.logfile(START, 11, [a])
+        log_b = self.logfile(START + 1, 12, [b])
+        self.assertEqual(mapping.resolve(self.facts(11, ["agy"]))["conversation_id"], a)
+        self.assertEqual(mapping.resolve(self.facts(12, ["agy"]))["conversation_id"], b)
+        with open(log_b, "a") as f:  # /new in the second terminal
+            f.write(f"I1127 conversation_manager.go:1282] Streaming conversation {c}\n")
+        self.assertEqual(mapping.resolve(self.facts(12, ["agy"]))["conversation_id"], c)
+
+    def test_resume_without_log(self):
+        a = "bbbbbbbb-0000-0000-0000-000000000001"
+        self.conv(a)
+        self.procs = {11: ("agy", START)}
+        r = mapping.resolve(self.facts(11, ["agy", "--conversation", a]))
+        self.assertEqual(r["conversation_id"], a)
 
 
 class Ps(unittest.TestCase):

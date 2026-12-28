@@ -1,6 +1,7 @@
 """Server tests against tests/fake_hc.py. Run: python3 -m unittest discover -s tests"""
 import http.client
 import json
+import re
 import os
 import sys
 import tempfile
@@ -162,6 +163,21 @@ class ServerTest(unittest.TestCase):
             server.hc_client.machines = orig
         self.assertEqual(q.get_nowait(), b'event: machine\ndata: {"id": "mb", "state": "connected"}\n\n')
 
+    def test_resolve_refreshes_stale_facts(self):
+        # 생길 때 받은 정보(zsh)로 못 찾으면 hc get 으로 새로 받아 agy 를 찾는다(t1dg 실측).
+        hub = server.Hub()
+        stale = {'address': 't9', 'pid': 5, 'foreground': {'pid': 5, 'argv': ['/bin/zsh', '-lc', 'exec agy']}}
+        new = {'pid': 5, 'foreground': {'pid': 5, 'argv': ['/x/agy', '--mode', 'plan']}}
+        orig_get, orig_mapping = server.hc_client.get, server.mapping
+        server.hc_client.get = lambda addr: new
+        server.mapping = type('M', (), {'resolve': staticmethod(
+            lambda f: {'kind': 'agy'} if 'agy' in f['foreground']['argv'][0] else None)})
+        try:
+            self.assertEqual(hub.resolve('t9', stale), {'kind': 'agy'})
+            self.assertEqual(hub.facts['t9']['foreground']['argv'][0], '/x/agy')
+        finally:
+            server.hc_client.get, server.mapping = orig_get, orig_mapping
+
     def test_ls_cache(self):
         time.sleep(1.1)
         n = lambda: (T / 'hc.log').read_text().splitlines().count('["ls"]')  # noqa: E731
@@ -225,6 +241,7 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(self.req('POST', '/api/push/subscribe', {'subscription': sub}, auth=False)[0], 401)
         # 상태가 blocked 로 바뀌면 백그라운드로 보내고 감사 기록에 결과 코드만 남긴다
         app = self.srv.RequestHandlerClass.app
+        app.pusher.last.clear()  # 앞 시험이 같은 터미널로 이미 보냈으면 60초 제한에 걸린다
         app._status_changed('mac/t3', 'blocked', 'working')
         for _ in range(50):
             if sub['endpoint'] in self.pushed:
@@ -401,6 +418,112 @@ class ServerTest(unittest.TestCase):
         st, d = self.req('POST', '/api/terminals/t1/keys', {'keys': ['esc', '1', 'ctrl+c']})
         self.assertEqual((st, d), (200, {'ok': True}))
 
+    def test_prompt_key_needs_open_prompt(self):
+        # 승인 창 버튼의 숫자는 창이 닫혔으면 보내지 않는다(입력칸에 '3' 이 글자로 들어가던 문제).
+        st, d = self.req('POST', '/api/terminals/t1/keys', {'keys': ['3'], 'prompt': True})
+        self.assertEqual((st, d['error']), (409, 'prompt_gone'))
+        screen = 'Grant requested permission?\n> 1. Yes, grant permission\n  2. No, deny permission\nesc to cancel'
+        orig = server.hc_client.read
+        server.hc_client.read = lambda tid, lines=30: {'text': screen}
+        self.addCleanup(setattr, server.hc_client, 'read', orig)
+        st, d = self.req('POST', '/api/terminals/t1/keys', {'keys': ['3'], 'prompt': True})
+        self.assertEqual((st, d['error']), (409, 'prompt_gone'))  # 그런 번호는 없음
+        st, d = self.req('POST', '/api/terminals/t1/keys', {'keys': ['2'], 'prompt': True})
+        self.assertEqual((st, d), (200, {'ok': True}))
+
+    CU_SCREEN = ('─' * 60 + '\n'
+                 '  │ Downloads 폴더에 어떤 파일이 있는지 Finder로 보기만\n\n'
+                 '    ◉ Finder (full access)\n      ⚠ Can open, change, or delete any file\n\n'
+                 '  Claude works in these apps in the background while\n\n'
+                 '  With full access, Claude can change or delete files\n  This approval lasts up to 24 hours.\n\n'
+                 '  ❯ Deny, and tell Claude what to do differently\n'
+                 '    Allow for this session (1 app)\n\n\n'
+                 '  enter to confirm · esc to cancel\n')
+
+    def test_cursor_menu_prompt(self):
+        # 실측 2026-12-28 computer-use 승인 창: 번호 없이 ❯ 로 고른다. 커서 기준 ↑/↓ 횟수 + Enter.
+        p = server.prompt_of(self.CU_SCREEN)
+        self.assertEqual([(o['label'], o['keys']) for o in p['options']],
+                         [('Deny, and tell Claude what to do differently', ['enter']),
+                          ('Allow for this session (1 app)', ['down', 'enter'])])
+        moved = self.CU_SCREEN.replace('  ❯ Deny', '    Deny').replace('    Allow for', '  ❯ Allow for')
+        self.assertEqual([o['keys'] for o in server.prompt_of(moved)['options']], [['up', 'enter'], ['enter']])
+        self.assertIsNone(server.prompt_of(self.CU_SCREEN.replace('enter to confirm', 'esc to cancel')))
+        orig = server.hc_client.read
+        server.hc_client.read = lambda tid, lines=30: {'text': self.CU_SCREEN}
+        self.addCleanup(setattr, server.hc_client, 'read', orig)
+        st, d = self.req('POST', '/api/terminals/t1/keys', {'keys': ['enter'], 'prompt': True})
+        self.assertEqual(st, 200)
+        st, d = self.req('POST', '/api/terminals/t1/keys', {'keys': ['up', 'enter'], 'prompt': True})
+        self.assertEqual((st, d['error']), (409, 'prompt_gone'))  # 커서가 이미 맨 위라 그런 선택지는 없음
+        st, d = self.req('POST', '/api/terminals/t1/keys', {'keys': ['down', 'enter'], 'prompt': True})
+        self.assertEqual((st, d), (200, {'ok': True}))
+
+    def test_idle_input_box(self):
+        # 실측(2026-12-11 Antigravity): 답을 마친 Antigravity 화면. herdr 는 blocked 라 해도 고를 것이 없다.
+        idle = ('  다음 단계로 바로 이어가겠습니다.\n' + '      1 artifact · /artifact to review\n'
+                + '─' * 40 + '\n>\n' + '─' * 40 + '\n? for shortcuts      auto · Gemini 4 Neon\n')
+        self.assertTrue(server.idle_input(idle))
+        self.assertIsNone(server.prompt_of(idle))
+        typed = idle.replace('\n>\n', '\n> 계속\n')
+        self.assertFalse(server.idle_input(typed))
+        self.assertFalse(server.idle_input('Do you want to proceed?\n❯ 1. Yes\n  2. No\n'))
+
+    def test_seen_status_uses_screen(self):
+        idle = '답을 마쳤습니다.\n' + '─' * 40 + '\n>\n' + '─' * 40 + '\n? for shortcuts\n'
+        ask = 'Do you want to proceed?\n❯ 1. Yes\n  2. No\n'
+        orig = server.hc_client.read
+        try:
+            server.hc_client.read = lambda addr, n: {'text': idle}
+            f = {'status': {'state': 'blocked', 'msg': 'Approve plan'}, 'status_ms': 1}
+            self.assertEqual(server.seen_status('t91', f), 'done')
+            server.hc_client.read = lambda addr, n: {'text': ask}
+            self.assertEqual(server.seen_status('t91', {**f, 'status_ms': 2}), 'blocked')  # 새 상태는 다시 읽는다
+            self.assertEqual(server.seen_status('mac/t91', f), 'blocked')  # 다른 기기는 화면을 안 읽는다
+            self.assertEqual(server.seen_status('t92', {'status': {'state': 'working'}}), 'working')
+        finally:
+            server.hc_client.read = orig
+
+    def test_send_forces_past_fake_blocked(self):
+        # 실측(2026-12-11 Antigravity): herdr 는 blocked('Approve plan')라 hc send 가 거절했지만 화면은 빈 입력칸이었다.
+        app = self.srv.RequestHandlerClass.app
+        idle = '끝.\n' + '─' * 40 + '\n>\n' + '─' * 40 + '\n? for shortcuts\n'
+        ask = 'Allow creation of this file?\n> 1. Yes, allow creation\n  2. No, deny creation\n'
+        sent = []
+        orig = app.find, server.hc_client.read, server.hc_client.send
+        app.find = lambda tid: {'address': tid, 'agent': 'antigravity', 'status': 'blocked'}
+        server.hc_client.send = lambda tid, text, force=False: sent.append(force)
+        try:
+            server.hc_client.read = lambda tid, n: {'text': idle}
+            app.act('t93', 'send', {'text': '계속'})
+            server.hc_client.read = lambda tid, n: {'text': ask}
+            app.act('t93', 'send', {'text': '계속'})  # 진짜 승인 창이면 강제로 넣지 않는다(herdr 가 거절)
+        finally:
+            app.find, server.hc_client.read, server.hc_client.send = orig
+        self.assertEqual(sent, [True, False])
+
+    def test_antigravity_subagent_prompt(self):
+        screen = '\n'.join([
+            '> 다음 단계도 계속 진행해 줘',
+            '  │ image-generator needs approval for GenerateImage',
+            '  │ ' + '─' * 40,
+            '  │ ● GenerateImage(v14_hero_brickbook)',
+            '  │ ctrl+k approve · alt+j manage',
+            '─' * 50, '>', '─' * 50,
+            '  ● Agent(image-generator: Hero Brickbook Nano Banana',
+            'esc to cancel          auto · Gemini 4 Neon · high'])
+        p = server.prompt_of(screen)
+        self.assertEqual(p['question'], 'image-generator needs approval for GenerateImage')
+        self.assertEqual(p['detail'], '● GenerateImage(v14_hero_brickbook)')
+        self.assertEqual(p['options'], [{'n': 1, 'label': '승인', 'key': 'ctrl+k'}])
+        orig = server.hc_client.read
+        server.hc_client.read = lambda tid, lines=30: {'text': screen}
+        self.addCleanup(setattr, server.hc_client, 'read', orig)
+        st, d = self.req('POST', '/api/terminals/t1/keys', {'keys': ['1'], 'prompt': True})
+        self.assertEqual((st, d['error']), (409, 'prompt_gone'))
+        st, d = self.req('POST', '/api/terminals/t1/keys', {'keys': ['ctrl+k'], 'prompt': True})
+        self.assertEqual((st, d), (200, {'ok': True}))
+
     def test_send_limits_and_json_only(self):
         self.assertEqual(self.req('POST', '/api/terminals/t1/send', {'text': 'x' * 8001})[0], 400)
         st, _ = self.req('POST', '/api/terminals/t1/send', None, headers={'Content-Type': 'text/plain'})
@@ -498,3 +621,347 @@ class ModeTest(unittest.TestCase):
             app._set_claude_mode('t1', 'bypass')
         self.assertEqual(e.exception.code, 'mode_unavailable')
         self.assertEqual(state['presses'], 4)  # 한 바퀴 돌고 처음 모드로 돌아와 멈춤
+
+
+class PromptTest(unittest.TestCase):
+    """실측 화면(2026-11-28). Antigravity 1.5.18 은 숫자 키 하나로 바로 고른다(1 → 명령 실행 확인)."""
+    AGY_NARROW = (
+        "● Explored 1 file (output.txt)\n"
+        "Run this command?\n"
+        "> 1. Yes, run command\n"
+        "  2. Yes, and always allow in this conversation for commands that start with\n"
+        "'python3 - <<'EOF''\n"
+        "  3. Yes, and always allow for commands that start with 'python3 - <<'EOF'' (Persist\n"
+        "to settings.json)\n"
+        "  4. No, cancel\n"
+        "\n"
+        "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n"
+        "esc to cancel                                    accept-edits · Gemini 4 Neon · high\n")
+    AGY_WIDE = (
+        "● Ran (python3 -c 'print(6*7)' > herdr_out.txt) (ctrl+o to expand)\n\n"
+        "Command\n" + "─" * 80 + "\n\n"
+        "Requesting permission for:\n"
+        "   python3 -c 'print(6*7)' > herdr_out.txt\n\n"
+        "Run this command?\n"
+        "> 1. Yes, run command\n"
+        "  2. Yes, and always allow in this conversation for commands that start with 'python3'\n"
+        "  3. Yes, and always allow for commands that start with 'python3' (Persist to settings.json)\n"
+        "  4. No, cancel\n\n"
+        "  ↑/↓ Navigate · tab Amend · ctrl+g edit/expand command\n"
+        "esc to cancel                                    accept-edits · Gemini 4 Argon · medium\n")
+
+    def test_agy_wrapped_options(self):
+        p = server.prompt_of(self.AGY_NARROW)
+        self.assertEqual([o['n'] for o in p['options']], [1, 2, 3, 4])
+        self.assertEqual(p['question'], 'Run this command?')
+        self.assertTrue(p['options'][1]['label'].endswith("start with 'python3 - <<'EOF''"))
+        self.assertEqual(p['options'][3]['label'], 'No, cancel')
+        self.assertEqual(p['detail'], '')
+
+    def test_agy_wide_has_command_detail(self):
+        p = server.prompt_of(self.AGY_WIDE)
+        self.assertEqual(len(p['options']), 4)
+        self.assertIn("python3 -c 'print(6*7)'", p['detail'])
+
+    def test_claude_box_unchanged(self):
+        screen = ("─" * 40 + "\n Bash command\n\n   ls -la\n   List files\n\n Do you want to proceed?\n"
+                  " ❯ 1. Yes\n   2. Yes, and don't ask again for ls commands in /tmp\n   3. No, and tell Claude what to do differently (esc)\n")
+        p = server.prompt_of(screen)
+        self.assertEqual(p['question'], 'Do you want to proceed?')
+        self.assertEqual([o['n'] for o in p['options']], [1, 2, 3])
+        self.assertIn('ls -la', p['detail'])
+
+
+class DataSaveTest(unittest.TestCase):
+    """Phone data: gzip for text bodies, and only the changed tail of the latest messages page."""
+
+    def test_delta(self):
+        import threading as th
+        store, lock = {}, th.Lock()
+        m = lambda i, t='x': {'id': f'm{i}', 'text': t}
+        a = server.delta_messages(store, lock, {'source': 'transcript', 'messages': [m(1), m(2), m(3)]}, None)
+        self.assertNotIn('delta', a)
+        # window slid by one (m1 out), m3 grew, m4 is new
+        b = server.delta_messages(store, lock, {'source': 'transcript', 'messages': [m(2), m(3, 'xy'), m(4)]}, a['etag'])
+        self.assertEqual(b['delta'], {'base': a['etag'], 'drop': 1, 'keep': 1})
+        self.assertEqual(b['messages'], [m(3, 'xy'), m(4)])
+        rebuilt = a['messages'][1:2] + b['messages']
+        self.assertEqual(rebuilt, [m(2), m(3, 'xy'), m(4)])
+        # unchanged page: nothing to send
+        c = server.delta_messages(store, lock, {'source': 'transcript', 'messages': rebuilt}, b['etag'])
+        self.assertEqual((c['messages'], c['delta']['keep'], c['etag']), ([], 3, b['etag']))
+        # unknown base or no overlap: full page
+        self.assertNotIn('delta', server.delta_messages(store, lock, {'messages': [m(9)]}, 'nope'))
+        self.assertNotIn('delta', server.delta_messages(store, lock, {'messages': [m(9)]}, a['etag']))
+
+    def test_gzip(self):
+        (T / 'web' / 'big.js').write_text('// pad\n' * 500)
+        srv = server.make_server(0)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            for enc, want in (('gzip, br', 'gzip'), ('', None)):
+                c = http.client.HTTPConnection('127.0.0.1', srv.server_address[1], timeout=10)
+                c.request('GET', '/big.js', headers={'Accept-Encoding': enc, 'Cookie': 'hc_token=' + (T / 'cfg' / 'token').read_text().strip()})
+                r = c.getresponse(); body = r.read(); c.close()
+                self.assertEqual(r.getheader('Content-Encoding'), want)
+                if want:
+                    import gzip
+                    self.assertEqual(gzip.decompress(body).decode(), '// pad\n' * 500)
+                    self.assertEqual(int(r.getheader('Content-Length')), len(body))
+        finally:
+            srv.RequestHandlerClass.app.hub.stop()
+            srv.shutdown()
+
+
+class ViewTest(unittest.TestCase):
+    """HTML 보기 주소: 토큰 없이 열리고, 같은 폴더 파일만, 숨김·비밀·폴더 밖·만료는 막는다."""
+
+    @classmethod
+    def setUpClass(cls):
+        site = W / 'site'
+        (site / 'img').mkdir(parents=True, exist_ok=True)
+        (site / 'index.html').write_text('<link rel=stylesheet href="s.css"><img src="img/a.png">')
+        (site / 's.css').write_text('body{}')
+        (site / 'img' / 'a.png').write_bytes(b'PNG')
+        (site / 'tool.sh').write_text('echo')
+        (site / 'api_key.css').write_text('SECRET')
+        cls.srv = server.make_server(0)
+        cls.port = cls.srv.server_address[1]
+        cls.token = (T / 'cfg' / 'token').read_text().strip()
+        threading.Thread(target=cls.srv.serve_forever, daemon=True).start()
+        cls.app = cls.srv.RequestHandlerClass.app
+        cls.fid = 'a' * 20
+        cls.app._files[cls.fid] = ('local', str((site / 'index.html').resolve()))
+        cls.app._files['b' * 20] = ('local', str((R / 'other.md').resolve()))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.app.hub.stop()
+        cls.srv.shutdown()
+
+    def get(self, path, auth=False):
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        c.request('GET', path, headers={'Authorization': f'Bearer {self.token}'} if auth else {})
+        r = c.getresponse()
+        body = r.read()
+        c.close()
+        return r.status, body, r
+
+    def link(self, fid=None):
+        st, body, _ = self.get(f'/api/files/{fid or self.fid}/view', auth=True)
+        self.assertEqual(st, 200)
+        return json.loads(body)['url']
+
+    def test_view(self):
+        self.assertEqual(self.get(f'/api/files/{self.fid}/view')[0], 401)  # 열쇠는 토큰이 있어야 받는다
+        url = self.link()
+        base = url.rsplit('/', 1)[0]
+        st, body, r = self.get(url)
+        self.assertEqual(st, 200)
+        self.assertIn('sandbox allow-scripts', r.getheader('Content-Security-Policy'))
+        self.assertNotIn('allow-same-origin', r.getheader('Content-Security-Policy'))
+        self.assertEqual(self.get(base + '/s.css')[:2], (200, b'body{}'))
+        self.assertEqual(self.get(base + '/img/a.png')[:2], (200, b'PNG'))
+        for bad in ('/tool.sh', '/api_key.css', '/../report.md', '/%2e%2e/report.md', '/img/../../report.md',
+                    '/missing.png'):
+            self.assertIn(self.get(base + bad)[0], (403, 404), bad)
+        self.assertEqual(self.get('/v/' + 'f' * 32 + '/index.html')[0], 404)
+        # md 같은 HTML 아닌 파일의 열쇠는 그 파일만 연다
+        md = self.link('b' * 20)
+        self.assertEqual(self.get(md)[0], 200)
+        self.assertEqual(self.get(md.rsplit('/', 1)[0] + '/notes/plan.md')[0], 403)
+        key = url.split('/')[2]
+        self.app._views[key] = (*self.app._views[key][:2], time.time() - 1)
+        self.assertEqual(self.get(url)[0], 404)  # 만료
+
+    @staticmethod
+    def remote_run(op, **args):
+        # 다른 Mac 에서 돌 스크립트를 이 Mac 의 python3 로 그대로 돌려 본다(hc exec 대신).
+        import subprocess
+        import remote
+        script = ('import json\nSRC = json.loads(%s)\nOP = %s\nARGS = json.loads(%s)\n' % (
+            json.dumps(json.dumps(remote._source())), json.dumps(op), json.dumps(json.dumps(args)))) + remote.RUNNER
+        r = subprocess.run([sys.executable, '-I', '-'], input=script.encode(), capture_output=True,
+                           env={**os.environ, 'HERDR_CHAT_FILES_ROOT': str(R)}, check=True)
+        return json.loads(r.stdout)
+
+    def test_remote_server_path(self):
+        # 서버의 다른 기기 경로 전체: 목록 → 열기 → 보기 주소(옆 파일 포함). remote.call 만 바꿔 끼운다.
+        import remote
+        app = self.app
+        orig = server.remote, app.hub.facts_for, remote.call
+        server.remote = remote
+        remote.call = lambda machine, op, **a: self.remote_run(op, **a)
+        app.hub.facts_for = lambda tid: {'cwd': str(W)}
+        try:
+            st, body, _ = self.get('/api/terminals/mac%2Ft3/files', auth=True)
+            self.assertEqual(st, 200)
+            by = {f['name']: f for f in json.loads(body)['files']}
+            self.assertIn('index.html', by)
+            fid = by['index.html']['file_id']
+            self.assertEqual(app._files[fid][0], 'mac')
+            st, body, _ = self.get(f'/api/files/{fid}', auth=True)
+            self.assertEqual((st, body[:5]), (200, b'<link'))
+            base = self.link(fid).rsplit('/', 1)[0]
+            self.assertEqual(self.get(base + '/img/a.png')[:2], (200, b'PNG'))
+            self.assertEqual(self.get(base + '/tool.sh')[0], 403)
+        finally:
+            server.remote, app.hub.facts_for, remote.call = orig
+
+    def test_remote_ops(self):
+        run = self.remote_run
+        got = run('files', kind=None, path=None, cwd=str(W))
+        self.assertIn('page.html', {f['name'] for f in got['files']})
+        page = str((W / 'site' / 'index.html').resolve())
+        import base64
+        self.assertEqual(base64.b64decode(run('read', path=page)['data'])[:5], b'<link')
+        self.assertEqual(base64.b64decode(run('view', page=page, rel='img/a.png')['data']), b'PNG')
+        self.assertEqual(run('view', page=page, rel='../report.md')['status'], 403)
+        self.assertEqual(run('read', path=str((W / 'api_key.md').resolve()))['error'], 'file_not_allowed')
+
+    def test_big_html(self):
+        # 그림이 박힌 발표 HTML(8MB 등)은 열리고, 앱이 직접 그리는 md 는 2MB 한도 그대로.
+        big = W / 'site' / 'deck.html'
+        big.write_bytes(b'<p>' + b'x' * (3 * 1024 * 1024) + b'</p>')
+        bigmd = W / 'site' / 'huge.md'
+        bigmd.write_bytes(b'x' * (2 * 1024 * 1024 + 1))
+        self.app._files['c' * 20] = ('local', str(big.resolve()))
+        self.app._files['d' * 20] = ('local', str(bigmd.resolve()))
+        st, body, _ = self.get(self.link('c' * 20))
+        self.assertEqual((st, len(body)), (200, big.stat().st_size))
+        st, body, r = self.get(self.link('d' * 20))
+        self.assertEqual(st, 413)
+        self.assertIn('text/html', r.getheader('Content-Type'))  # 새 탭에서 JSON 대신 안내 글
+        # 다른 기기: 4MB 출력 한도보다 큰 파일을 조각으로 나눠 받는다
+        import remote
+        calls = []
+        orig = remote.call
+        remote.call = lambda machine, op, **a: calls.append(a['offset']) or self.remote_run(op, **a)
+        try:
+            got = remote.fetch('mac', 'read', path=str(big.resolve()))
+        finally:
+            remote.call = orig
+        self.assertEqual(got['data'], big.read_bytes())
+        self.assertEqual(len(calls), 2)
+
+    def test_progress_shell(self):
+        # 받는 중 화면: 분모(그림 포함 크기), 열쇠 두 개, 보낸 양 세기, 열쇠 없으면 404
+        st, body, _ = self.get(f'/api/files/{self.fid}/view', auth=True)
+        v = json.loads(body)
+        site = W / 'site'
+        want = sum((site / n).stat().st_size for n in ('index.html', 's.css', 'img/a.png'))
+        self.assertEqual(v['total'], want)
+        self.assertEqual(v['frame'], v['tab'])  # 앱 안 칸과 새 탭이 같은 주소: 두 번 받지 않는다
+        st, body, r = self.get(v['tab'])
+        self.assertEqual(st, 200)
+        self.assertIn(b'src="index.html"', body)
+        self.assertIn("connect-src 'self'", r.getheader('Content-Security-Policy'))
+        prog = lambda u: json.loads(self.get(u + '.progress')[1])['sent']  # noqa: E731
+        self.assertEqual(prog(v['tab']), 0)
+        base = v['tab'].rstrip('/')
+        self.get(base + '/index.html'); self.get(base + '/s.css'); self.get(base + '/img/a.png')
+        self.assertEqual(prog(v['tab']), want)
+        self.get(v['tab'])
+        self.assertEqual(prog(v['tab']), 0)  # 화면을 다시 열면 0 부터
+        self.assertEqual(self.get('/v/' + 'e' * 32 + '/.progress')[0], 404)
+
+    def test_compact_images(self):
+        import shutil as sh
+        import struct
+        import zlib
+        if not sh.which('cwebp'):
+            self.skipTest('cwebp 없음')
+        # 1600x400 잡음 PNG(약 2MB): 줄일 만한 크기
+        w, h = 1600, 400
+        raw = b''.join(b'\x00' + os.urandom(w * 3) for _ in range(h))
+        chunk = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)  # noqa: E731
+        png = b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + \
+            chunk(b'IDAT', zlib.compress(raw, 1)) + chunk(b'IEND', b'')
+        (W / 'site' / 'img' / 'big.png').write_bytes(png)
+        old_dir = server.SHRINK_DIR
+        server.SHRINK_DIR = T / 'shrink'
+        try:
+            st, body, _ = self.get(f'/api/files/{self.fid}/view?compact=1', auth=True)
+            v = json.loads(body)
+            self.assertTrue(v['compact'])
+            st, small, r = self.get(v['tab'] + 'img/big.png')
+            self.assertEqual((st, r.getheader('Content-Type')), (200, 'image/webp'))
+            self.assertLess(len(small), len(png) // 4)
+            self.assertTrue(any((T / 'shrink').iterdir()))  # 다음에는 캐시에서
+            # 진행 표시는 원본 크기로 센다
+            self.assertEqual(json.loads(self.get(v['tab'] + '.progress')[1])['sent'], len(png))
+            st, orig, r = self.get(v['full_tab'] + 'img/big.png')
+            self.assertEqual((st, orig), (200, png))
+            # 휴대폰이 아니면 줄이지 않는다
+            v2 = json.loads(self.get(f'/api/files/{self.fid}/view', auth=True)[1])
+            self.assertNotIn('full_tab', v2)
+            self.assertEqual(self.get(v2['tab'] + 'img/big.png')[1], png)
+        finally:
+            server.SHRINK_DIR = old_dir
+
+    def test_slim_fonts(self):
+        try:
+            from fontTools.fontBuilder import FontBuilder
+            from fontTools.pens.ttGlyphPen import TTGlyphPen
+            import brotli  # noqa: F401 - woff2 로 줄이려면 필요
+        except ImportError:
+            self.skipTest('fonttools·brotli 없음')
+        import base64 as b64
+        import io
+        # 글자 5개짜리 작은 TTF 를 만들어 HTML 에 박고, 쓰인 글자만 남는지 본다
+        chars = 'ABC가나'
+        names = ['.notdef'] + ['g%d' % i for i in range(len(chars))]
+        fb = FontBuilder(1000, isTTF=True)
+        fb.setupGlyphOrder(names)
+        fb.setupCharacterMap({ord(c): n for c, n in zip(chars, names[1:])})
+        pen = TTGlyphPen(None)
+        pen.moveTo((0, 0)); pen.lineTo((500, 0)); pen.lineTo((500, 500)); pen.closePath()
+        fb.setupGlyf({n: pen.glyph() for n in names})
+        fb.setupHorizontalMetrics({n: (600, 0) for n in names})
+        fb.setupHorizontalHeader(ascent=800, descent=-200)
+        fb.setupNameTable({'familyName': 'T', 'styleName': 'R'})
+        fb.setupOS2(); fb.setupPost()
+        buf = io.BytesIO(); fb.save(buf)
+        uri = b'data:font/ttf;base64,' + b64.b64encode(buf.getvalue())
+        page = b'<style>@font-face{src:url(' + uri + b') format("truetype")}</style><p>A\xea\xb0\x80</p>'
+        slim = server.slim_fonts(page)
+        self.assertIsNotNone(slim)
+        self.assertIn(b'data:font/woff2;base64,', slim)
+        self.assertIn(b'format("woff2")', slim)
+        self.assertIn('A가'.encode(), slim)
+        from fontTools.ttLib import TTFont
+        m = re.search(rb'woff2;base64,([A-Za-z0-9+/=]+)', slim)
+        cmap = TTFont(io.BytesIO(b64.b64decode(m.group(1)))).getBestCmap()
+        self.assertIn(ord('가'), cmap)
+        self.assertNotIn(ord('나'), cmap)  # 페이지에 없는 글자는 빠진다
+
+    def test_reopen_uses_cache(self):
+        # 다시 열면 같은 주소, 그대로면 304(본문 없음), 바뀌면 새로 받는다.
+        v1 = json.loads(self.get(f'/api/files/{self.fid}/view', auth=True)[1])
+        v2 = json.loads(self.get(f'/api/files/{self.fid}/view', auth=True)[1])
+        self.assertEqual(v1['url'], v2['url'])
+        st, body, r = self.get(v1['url'])
+        etag = r.getheader('ETag')
+        self.assertEqual((st, r.getheader('Cache-Control')), (200, 'private, no-cache'))
+        c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+        c.request('GET', v1['url'], headers={'If-None-Match': etag})
+        r2 = c.getresponse(); self.assertEqual((r2.status, r2.read()), (304, b'')); c.close()
+        page = W / 'site' / 'index.html'
+        old = page.read_text()
+        page.write_text(old + '<!-- changed -->')
+        try:
+            c = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
+            c.request('GET', v1['url'], headers={'If-None-Match': etag})
+            r3 = c.getresponse(); body3 = r3.read(); c.close()
+            self.assertEqual(r3.status, 200)
+            self.assertIn(b'changed', body3)
+        finally:
+            page.write_text(old)
+        # 서버를 다시 켜도(열쇠 목록이 비어도) 다시 열면 같은 주소
+        self.app._views.clear()
+        v3 = json.loads(self.get(f'/api/files/{self.fid}/view', auth=True)[1])
+        self.assertEqual(v3['url'], v1['url'])
+        # 휴대폰용과 원본은 다른 주소(받아 둔 것이 섞이지 않게)
+        v4 = json.loads(self.get(f'/api/files/{self.fid}/view?compact=1', auth=True)[1])
+        self.assertNotEqual(v4['url'], v1['url'])
+        self.assertEqual(v4['full_tab'], v1['tab'])
