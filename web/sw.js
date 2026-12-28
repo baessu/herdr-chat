@@ -1,6 +1,6 @@
 // App shell only: network first (revalidated, never a stale HTTP-cache copy), cache as offline fallback.
 // /api/, /v/ (file viewer) and mock/ are never cached. Bump CACHE when shipping so old shells are dropped.
-const CACHE = 'herdr-chat-v46';
+const CACHE = 'herdr-chat-v66';
 const SHELL = ['./', 'index.html', 'app.js', 'style.css', 'manifest.webmanifest', 'icon.svg', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {

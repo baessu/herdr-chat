@@ -55,14 +55,19 @@
     <header class="pane-head">
       <h1>에이전트</h1>
       <span id="conn" class="conn" aria-live="polite"></span>
-      <a id="chrome-btn" class="btn push-btn chrome-btn" href="#chrome" title="평소 쓰는 Chrome 의 탭 보기" aria-label="Chrome 탭 보기">🌐</a>
-      <button id="recent-btn" class="btn recent-btn" type="button" aria-pressed="false" title="최근 48시간 안에 움직인 것만 보기" aria-label="최근 48시간만 보기">🕒</button>
-      <button id="push-btn" class="btn push-btn" type="button" aria-label="알림 설정" title="알림 설정">🔔</button>
+      <a id="chrome-btn" class="btn push-btn chrome-btn" href="#chrome" title="평소 쓰는 Chrome 의 탭 보기" aria-label="Chrome 탭 보기"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><path d="M2.5 12h19"/><path d="M12 2.5a14.5 14.5 0 0 1 0 19a14.5 14.5 0 0 1 0-19z"/></svg></a>
+      <button id="push-btn" class="btn push-btn" type="button" aria-label="알림 설정" title="알림 설정"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg></button>
     </header>
     <div class="search-wrap">
       <input id="search" type="search" placeholder="검색: 이름·폴더·id" aria-label="에이전트 검색" autocomplete="off">
     </div>
-    <div id="list" class="list"></div>
+    <div class="list-sort-wrap">
+      <div id="list-sort" class="seg" role="group" aria-label="목록 정렬">
+        <button class="btn" type="button" data-sort="place">공간별</button>
+        <button class="btn" type="button" data-sort="recent">최근 작업순</button>
+      </div>
+    </div>
+    <div class="list-stage"><div id="list" class="list"></div><div id="list-peek" class="list list-peek" aria-hidden="true" hidden></div></div>
   </aside>
 
   <main class="chat-pane">
@@ -77,9 +82,9 @@
         </div>
         <span id="sync" class="sync" hidden>갱신 중</span>
         <span id="chat-status" class="badge"></span>
-        <button id="mode-btn" class="btn icon-text" type="button" aria-label="권한 모드" title="권한 모드" hidden><span class="ico" aria-hidden="true">🔐</span><span id="mode-lbl" class="lbl">권한</span></button>
-        <button id="files-btn" class="btn icon-text" type="button" aria-pressed="false" aria-label="결과물"><span class="ico" aria-hidden="true">📁</span><span class="lbl">결과물</span><span id="files-count" class="count" hidden></span></button>
-        <button id="screen-toggle" class="btn icon-text" type="button" aria-pressed="false" aria-label="화면 보기"><span class="ico" aria-hidden="true">🖥️</span><span class="lbl">화면 보기</span></button>
+        <button id="mode-btn" class="btn icon-text" type="button" aria-label="권한 모드" title="권한 모드" hidden><span class="ico" aria-hidden="true"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg></span><span id="mode-lbl" class="lbl">권한</span></button>
+        <button id="files-btn" class="btn icon-text" type="button" aria-pressed="false" aria-label="결과물"><span class="ico" aria-hidden="true"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg></span><span class="lbl">결과물</span><span id="files-count" class="count" hidden></span></button>
+        <button id="screen-toggle" class="btn icon-text" type="button" aria-pressed="false" aria-label="화면 보기"><span class="ico" aria-hidden="true"><svg class="i i-screen" viewBox="0 0 24 24" aria-hidden="true"><rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8M12 17v4"/></svg><svg class="i i-talk" viewBox="0 0 24 24" aria-hidden="true"><path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z"/></svg></span><span class="lbl">화면 보기</span></button>
       </header>
 
       <section id="blocked" class="wait-panel" hidden>
@@ -119,7 +124,7 @@
         <div id="chips" class="chips" hidden></div>
         <button id="suggest" class="suggest" type="button" hidden></button>
         <div class="composer-row">
-          <button id="attach-btn" class="btn attach" type="button" aria-label="파일 첨부" title="파일 첨부">📎</button>
+          <button id="attach-btn" class="btn attach" type="button" aria-label="파일 첨부" title="파일 첨부"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg></button>
           <input id="attach-input" type="file" multiple hidden>
           <textarea id="input" rows="1" placeholder="메시지 (Enter=줄바꿈)" aria-label="보낼 메시지"></textarea>
           <button id="send" class="btn primary" type="submit">보내기</button>

@@ -40,7 +40,7 @@ os.utime(R / 'proj/old.md', (0, time.time() - 3 * 86400))
 (T / 'outside.md').write_text('SECRET')
 os.environ.update(HC_BIN=str(HERE / 'fake_hc.py'), FAKE_DOC_DIR=str(D), FAKE_CWD=str(W),
                   HERDR_CHAT_FILES_ROOT=str(R), FAKE_HC_LOG=str(T / 'hc.log'), HERDR_CHAT_WEB=str(T / 'web'),
-                  HERDR_CHAT_LOG_DIR=str(T / 'logs'), HERDR_CHAT_CONFIG_DIR=str(T / 'cfg'), HERDR_CHAT_TOKEN_FILE=str(T / 'cfg' / 'token'))
+                  HERDR_CHAT_LOG_DIR=str(T / 'logs'), HERDR_CORE_STATE=str(T / 'core'), HERDR_CHAT_CONFIG_DIR=str(T / 'cfg'), HERDR_CHAT_TOKEN_FILE=str(T / 'cfg' / 'token'))
 sys.path.insert(0, str(HERE.parent))
 os.environ['HERDR_CHAT_MACHINE_LABELS'] = 'local=iMac,macbook-pro=MacBook'  # 설정 읽기도 함께 시험
 import server  # noqa: E402
@@ -215,8 +215,16 @@ class ServerTest(unittest.TestCase):
         st, d = self.req('POST', '/api/terminals/t2/attach', {'name': 'a.txt', 'data': b64})
         self.assertEqual((st, d['error']), (403, 'shell_blocked'))
         big = base64.b64encode(b'x' * (8 * 1024 * 1024 + 1)).decode()
-        st, d = self.req('POST', '/api/terminals/t1/attach', {'name': 'big.bin', 'data': big})
+        # other machines: hc put's 8MB is the limit
+        st, d = self.req('POST', '/api/terminals/mac%2Ft3/attach', {'name': 'big.bin', 'data': big})
         self.assertEqual((st, d['error']), (413, 'file_too_large'))
+        # this machine: over 8MB lands beside the terminal without hc (where hc put would put it)
+        st, d = self.req('POST', '/api/terminals/t1/attach', {'name': 'big.bin', 'data': big})
+        self.assertEqual(st, 200)
+        self.assertEqual(d['path'], str(T / 'core' / 'default' / 'files' / 't1' / 'big.bin'))
+        self.assertEqual(os.path.getsize(d['path']), 8 * 1024 * 1024 + 1)
+        st, d = self.req('POST', '/api/terminals/t1/attach', {'name': 'big.bin', 'data': big})
+        self.assertEqual(d['name'], 'big_1.bin')  # name taken: suffix, never overwrite
         self.assertEqual(self.req('POST', '/api/terminals/t1/attach', {'name': 'a', 'data': '%%%'})[0], 400)
         # 다른 요청은 본문 한도가 그대로(64KB)
         self.assertEqual(self.req('POST', '/api/terminals/t1/send', {'text': 'x' * 70000})[0], 413)

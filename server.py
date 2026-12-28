@@ -56,8 +56,9 @@ FOREGROUND_AGENTS = {'claude': 'claude-code', 'codex': 'codex'}
 KEYS = {'enter', 'esc', 'up', 'down', 'left', 'right', 'tab', *'123456789', 'y', 'n', 'ctrl+c', 'ctrl+k'}
 MAX_TEXT = 8000
 MAX_BODY = 64 * 1024
-MAX_ATTACH = 8 * 1024 * 1024                 # hc put 한도(terminal.put)
-MAX_ATTACH_BODY = MAX_ATTACH * 4 // 3 + 64 * 1024  # base64 로 부푼 크기, attach 요청에만
+MAX_ATTACH = 8 * 1024 * 1024                 # hc put 한도(terminal.put, 실측 'at most 8 MB per put')
+MAX_ATTACH_LOCAL = 100 * 1024 * 1024         # 이 기기 터미널은 hc 를 거치지 않고 직접 놓는다(영상 등)
+MAX_ATTACH_BODY = MAX_ATTACH_LOCAL * 4 // 3 + 64 * 1024  # base64 로 부푼 크기, attach 요청에만
 ATTACH_BAD_CHARS = re.compile(r'[^가-힣ㄱ-ㅎㅏ-ㅣA-Za-z0-9 _\-.()]')
 # 로그인 화면을 그리는 데 필요한 정적 자원. 사용자 데이터가 없는 코드·그림뿐이다.
 PUBLIC_EXT = {'.html', '.css', '.js', '.png', '.svg', '.ico', '.webmanifest'}
@@ -373,6 +374,28 @@ def attach_name(name):
     if not ext:
         stem, ext = name, '.bin'
     return stem[:max(1, 120 - len(ext))] + ext[:20]
+
+
+def put_local(tid, name, raw):
+    """hc put 이 거절하는 8MB 넘는 파일을 hc 가 놓는 바로 그 폴더에 직접 놓는다(이 기기 터미널만).
+    폴더는 터미널을 지울 때 hc 가 함께 지운다. 이름이 겹치면 hc 처럼 뒤에 번호를 붙인다."""
+    hc_client.terminal_id(tid)  # t123 형식만: 경로 조작 방지
+    session = os.environ.get('HC_SESSION') or 'default'
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', session):
+        session = 'default'
+    base = os.environ.get('HERDR_CORE_STATE') or os.path.expanduser('~/.local/state/herdr-core')  # 시험용으로 바꿀 수 있다
+    folder = os.path.join(base, session, 'files', tid)
+    os.makedirs(folder, mode=0o700, exist_ok=True)
+    stem, ext = os.path.splitext(name)
+    for i in range(1000):
+        path = os.path.join(folder, name if i == 0 else f'{stem}_{i}{ext}')
+        try:
+            with open(path, 'xb') as f:
+                f.write(raw)
+            return path
+        except FileExistsError:
+            continue
+    raise HcError('attach_failed', '같은 이름 파일이 너무 많습니다.', 409)
 
 
 def status_of(facts):
@@ -1032,15 +1055,22 @@ class App:
             data = body.get('data')
             if not isinstance(data, str):
                 raise HcError('bad_data', '파일 내용이 없습니다.', 400)
-            if len(data) > MAX_ATTACH_BODY:
-                raise HcError('file_too_large', '8MB 까지 올릴 수 있습니다.', 413)
+            local = '/' not in tid
+            limit = MAX_ATTACH_LOCAL if local else MAX_ATTACH
+            too_big = HcError('file_too_large', f'{limit // 1048576}MB 까지 올릴 수 있습니다.', 413)
+            if len(data) > limit * 4 // 3 + 4:
+                raise too_big
             try:
                 raw = base64.b64decode(data, validate=True)
             except ValueError:
                 raise HcError('bad_data', '파일 내용(base64)이 올바르지 않습니다.', 400) from None
             size = len(raw)
-            if size > MAX_ATTACH:
-                raise HcError('file_too_large', '8MB 까지 올릴 수 있습니다.', 413)
+            if size > limit:
+                raise too_big
+            if size > MAX_ATTACH:  # local only: hc put refuses >8MB, so land it where hc would
+                landed = put_local(tid, name, raw)
+                audit(tid, 'attach', 0, 'ok', name=name, bytes=size)
+                return {'ok': True, 'path': landed, 'name': os.path.basename(landed), 'size': size}
             tmp = tempfile.mkdtemp(prefix='herdr-chat-')  # 0700
             try:
                 path = os.path.join(tmp, name)

@@ -498,6 +498,15 @@ function main() {
     return (m && m.label) || id;
   }
 
+  function whenAgo(ms) {
+    if (!ms) return '';
+    const min = Math.floor((Date.now() - ms) / 60000);
+    if (min < 1) return '방금';
+    if (min < 60) return min + '분 전';
+    if (min < 1440) return Math.floor(min / 60) + '시간 전';
+    return Math.floor(min / 1440) + '일 전';
+  }
+
   function ago(ms) {
     if (!ms) return '';
     const min = Math.floor((Date.now() - ms) / 60000);
@@ -557,16 +566,16 @@ function main() {
     return spaces;
   }
 
-  function renderList() {
+  function renderList(target = $('list'), sort = state.listSort) {
     const q = $('search').value.trim().toLowerCase();
     const has = (...xs) => xs.some((x) => String(x || '').toLowerCase().includes(q));
     const isBlocked = (e) => e.kind === 'terminal' && e.t.status === 'blocked';
     const isCur = (e) => (e.kind === 'terminal' && e.t.id === state.current) || (e.kind === 'doc' && e.id === state.docId);
     const open = (key, dflt) => (q ? true : key in folds ? !folds[key] : dflt);
-    const cutoff = state.recent ? Date.now() - RECENT_MS : 0;
-    const narrow = q || state.recent;
+    const narrow = !!q;
     const frag = document.createDocumentFragment();
     const waiting = [];
+    const flat = []; // every shown terminal, for the 최근 작업순 view
     const body = document.createDocumentFragment();
 
     for (const m of state.machines) {
@@ -579,9 +588,10 @@ function main() {
         for (const tab of sp.tabs) {
           const ctx = has(label, sp.name, tab.name);
           const entries = tab.entries.filter((e) => (!q || ctx || (e.kind === 'terminal'
-            ? has(e.t.id, e.t.title, e.t.where, e.t.agent) : has(e.title)))
-            && (!cutoff || (e.kind === 'terminal' && (e.t.status_ms || 0) >= cutoff)));
-          entries.filter(isBlocked).forEach((e) => waiting.push({ e, where: label + ' · ' + sp.name + ' · ' + tab.name }));
+            ? has(e.t.id, e.t.title, e.t.where, e.t.agent) : has(e.title))));
+          const at = (e) => ({ t: e.t, machine: label, space: sp.name, tab: tab.name });
+          entries.filter(isBlocked).forEach((e) => waiting.push(at(e)));
+          entries.filter((e) => e.kind === 'terminal' && !isBlocked(e)).forEach((e) => flat.push(at(e)));
           if (entries.length || !narrow) tabs.push({ tab, entries });
         }
         if (!tabs.length && narrow) continue;
@@ -593,6 +603,12 @@ function main() {
         if (!spOpen) continue;
         const many = tabs.length >= TAB_FOLD_AT;
         for (const { tab, entries } of tabs) {
+          if (tab.name === NO_TAB && entries.length === 1 && !q) {
+            const n = entryNode(entries[0]);
+            n.classList.add('in-space');
+            sub.append(n);
+            continue;
+          }
           const tabOpen = open(tab.key, !many || entries.some(isBlocked) || entries.some(isCur));
           sub.append(withAdd(foldHead('tab-head', tab.key, tab.name, entries, tabOpen),
             !down && sp.id && tab.id && { kind: 'panel', machine: m.id, space: sp.id, tab: tab.id,
@@ -612,16 +628,29 @@ function main() {
       if (mOpen) body.append(sub);
     }
 
-    if (waiting.length) {
-      waiting.sort((a, b) => (b.e.t.status_ms || 0) - (a.e.t.status_ms || 0));
-      frag.append(el('div', 'group-title alert', '답을 기다리는 중 ' + waiting.length));
-      waiting.forEach((w) => frag.append(item(w.e.t, w.where)));
+    const newest = (a, b) => (b.t.status_ms || 0) - (a.t.status_ms || 0);
+    const many = state.machines.length > 1;
+    const section = (title, list, cls = '') => {
+      if (!list.length) return;
+      frag.append(el('div', 'group-title' + cls, title + ' ' + list.length));
+      list.sort(newest).forEach((x) => frag.append(row2(x, many)));
+    };
+    section('답을 기다리는 중', waiting, ' alert');
+    if (sort === 'recent') {
+      // urgency first, then newest activity (status_ms = last status change: started/finished working, asked)
+      section('작업 중', flat.filter((x) => x.t.status === 'working'));
+      section('최근', flat.filter((x) => x.t.status !== 'working'));
+      if (!flat.length && !waiting.length) {
+        frag.append(el('div', 'list-msg', q ? '검색 결과가 없습니다.' : '열린 에이전트가 없습니다.'));
+      }
+      target.replaceChildren(frag);
+      return;
     }
     frag.append(body);
     if (!body.childNodes.length) {
-      frag.append(el('div', 'list-msg', q ? '검색 결과가 없습니다.' : state.recent ? '48시간 안에 움직인 에이전트가 없습니다.' : '열린 에이전트가 없습니다.'));
+      frag.append(el('div', 'list-msg', q ? '검색 결과가 없습니다.' : '열린 에이전트가 없습니다.'));
     }
-    $('list').replaceChildren(frag);
+    target.replaceChildren(frag);
   }
 
   const ADD_LABEL = { space: '새 공간', tab: '새 탭', panel: '새 칸' };
@@ -646,9 +675,10 @@ function main() {
     b.title = name;
     b.append(el('span', 'fold-name', name));
     const terms = entries.filter((e) => e.kind === 'terminal');
-    if (terms.length) b.append(el('span', 'fold-count', String(terms.length)));
     const n = terms.filter((e) => e.t.status === 'blocked').length;
     if (n) b.append(el('span', 'badge blocked', '대기 ' + n));
+    // count last, so every row's count sits in the same column whether or not a badge is shown
+    if (terms.length) b.append(el('span', 'fold-count', String(terms.length)));
     return b;
   }
 
@@ -667,18 +697,50 @@ function main() {
     return b;
   }
 
-  // where: shown in the waiting group so you know which space/tab it belongs to
-  function item(t, where) {
-    const b = el('button', 'item' + (where ? ' is-blocked' : ''));
+  // Status, by how much it asks of you: 대기 is the only filled pill; 작업 중 is colored text; the rest stay quiet.
+  function stat(t) {
+    const s = el('span');
+    badge(s, t.status, t);
+    s.className = s.className.replace(/^badge/, 'stat');
+    return s;
+  }
+
+  // Workspace tag: a stable hue per name, so the same workspace is recognisable by color alone.
+  function tag(name) {
+    let h = 0;
+    for (const ch of name) h = (h * 31 + ch.codePointAt(0)) % 360;
+    const s = el('span', name === NO_SPACE ? 'tag none' : 'tag', name);
+    s.style.setProperty('--h', String(h));
+    s.title = name;
+    return s;
+  }
+
+  // One-line row in the space tree (the tree already says where it is).
+  function item(t) {
+    const b = el('button', 'item');
     b.type = 'button';
     b.dataset.id = t.id;
     if (t.id === state.current) b.setAttribute('aria-current', 'true');
-    b.append(agentIcon(t.agent), el('span', 'item-title', t.title || t.id), el('span', 'item-sub', [where, t.id].filter(Boolean).join(' · ')));
-    if (!t.chat) b.append(el('span', 'chip', '화면만'));
-    if (!t.writable) b.append(el('span', 'chip', '보기 전용'));
-    const bd = el('span');
-    badge(bd, t.status, t);
-    b.append(bd);
+    b.append(agentIcon(t.agent), el('span', 'item-title', t.title || t.id));
+    if (!t.chat || !t.writable) b.append(el('span', 'flag', !t.writable ? '보기 전용' : '화면만'));
+    b.append(stat(t));
+    return b;
+  }
+
+  // Two-line row (waiting group, 최근 작업순): title · time / workspace tag › tab · status.
+  function row2(x, many) {
+    const t = x.t;
+    const b = el('button', 'item row2' + (t.status === 'blocked' ? ' is-blocked' : ''));
+    b.type = 'button';
+    b.dataset.id = t.id;
+    b.title = t.id;
+    if (t.id === state.current) b.setAttribute('aria-current', 'true');
+    const meta = el('span', 'r-meta');
+    meta.append(tag(x.space));
+    const path = [many && x.machine, x.tab !== NO_TAB && x.tab !== OUTSIDE && x.tab].filter(Boolean).join(' · ');
+    if (path) meta.append(el('span', 'r-path', path));
+    if (!t.chat || !t.writable) meta.append(el('span', 'flag', !t.writable ? '보기 전용' : '화면만'));
+    b.append(agentIcon(t.agent), el('span', 'item-title', t.title || t.id), el('span', 'r-time', whenAgo(t.status_ms)), meta, stat(t));
     return b;
   }
 
@@ -708,17 +770,117 @@ function main() {
     else if (b && b.dataset.id) location.hash = enc(b.dataset.id);
   });
   $('search').addEventListener('input', () => renderList());
-
-  // ---------- 48-hour filter ----------
-  const RECENT_MS = 48 * 3600 * 1000;
-  state.recent = localStorage.getItem('hc_recent') === '1';
-  $('recent-btn').setAttribute('aria-pressed', String(state.recent));
-  $('recent-btn').addEventListener('click', () => {
-    state.recent = !state.recent;
-    localStorage.setItem('hc_recent', state.recent ? '1' : '0');
-    $('recent-btn').setAttribute('aria-pressed', String(state.recent));
-    renderList();
+  // one-shot motion classes come off when done: a pane coming back from display:none
+  // would otherwise replay them (the second jump after navigating)
+  document.addEventListener('animationend', (e) => {
+    if (e.target.classList) e.target.classList.remove('enter', 'from-left', 'from-right');
   });
+
+  // ---------- list order: by space/tab, or newest activity first ----------
+  state.listSort = localStorage.getItem('hc_list_sort') === 'recent' ? 'recent' : 'place';
+  const syncListSort = () => $('list-sort').querySelectorAll('.btn')
+    .forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.sort === state.listSort)));
+  syncListSort();
+  const setListSort = (sort, slide = true) => {
+    if (sort === state.listSort) return;
+    state.listSort = sort;
+    localStorage.setItem('hc_list_sort', sort);
+    syncListSort();
+    renderList();
+    $('list').scrollTop = 0;
+    if (!slide) return;
+    const list = $('list'); // slide in from the side the tab sits on
+    list.classList.remove('from-left', 'from-right');
+    void list.offsetWidth;
+    list.classList.add(sort === 'recent' ? 'from-right' : 'from-left');
+  };
+  $('list-sort').addEventListener('click', (e) => {
+    const b = e.target.closest('.btn');
+    if (b) setListSort(b.dataset.sort);
+  });
+  // Swipe the list sideways like pages: the list follows the finger and the other view
+  // (rendered into #list-peek) slides in beside it. 공간별 is the left page, 최근 작업순 the right.
+  const peek = $('list-peek');
+  let drag = null;
+  const seg = $('list-sort');
+  const place = (dx, w, side) => {
+    $('list').style.transform = `translateX(${dx}px)`;
+    if (side) peek.style.transform = `translateX(${dx + side * w}px)`;
+    // selection thumb tracks the page: 0 = 공간별, 1 = 최근 작업순
+    const base = state.listSort === 'recent' ? 1 : 0;
+    seg.style.setProperty('--seg-p', String(Math.min(1, Math.max(0, base - dx / w))));
+  };
+  const settle = (ms, dx, w, side, done) => {
+    const els = [$('list'), peek];
+    els.forEach((x) => { x.style.transition = `transform ${ms}ms cubic-bezier(0.32, 0.72, 0, 1)`; });
+    seg.classList.remove('dragging');
+    void peek.offsetWidth; // commit the transition before moving
+    place(dx, w, side);
+    setTimeout(() => {
+      els.forEach((x) => { x.style.transition = ''; x.style.transform = ''; });
+      seg.style.removeProperty('--seg-p');
+      peek.hidden = true;
+      peek.replaceChildren();
+      done && done();
+    }, ms);
+  };
+  $('list').addEventListener('touchstart', (e) => {
+    const t = e.touches[0];
+    // ignore multi-touch and the screen edge (iOS back gesture)
+    drag = e.touches.length === 1 && t.clientX > 24 && t.clientX < innerWidth - 24
+      ? { x: t.clientX, y: t.clientY, t0: Date.now(), mode: 'pending' } : null;
+  }, { passive: true });
+  $('list').addEventListener('touchmove', (e) => {
+    if (!drag || drag.mode === 'scroll') return;
+    const t = e.touches[0];
+    const dx = t.clientX - drag.x, dy = t.clientY - drag.y;
+    if (drag.mode === 'pending') {
+      // decide on the very first move: iOS commits to a vertical scroll before a later
+      // preventDefault can stop it, which made the list bounce up and down mid-swipe
+      if (dx === 0 && dy === 0) return;
+      if (Math.abs(dx) <= 1.2 * Math.abs(dy)) { drag.mode = 'scroll'; return; } // vertical scroll wins
+      e.preventDefault();
+      drag.mode = 'drag';
+      $('list').style.overflowY = 'hidden'; // belt and braces: no scrolling underneath a page turn
+      seg.classList.add('dragging'); // thumb follows the finger 1:1, no easing lag
+      drag.w = $('list').clientWidth;
+      drag.to = dx < 0 ? (state.listSort === 'place' ? 'recent' : null) : (state.listSort === 'recent' ? 'place' : null);
+      drag.side = drag.to ? (dx < 0 ? 1 : -1) : 0; // peek sits right (+1) or left (-1)
+      if (drag.to) {
+        renderList(peek, drag.to);
+        peek.hidden = false;
+        peek.scrollTop = 0;
+      }
+    }
+    e.preventDefault(); // we own this gesture now: no vertical scroll underneath
+    if (Math.abs(dx) < 16 && Math.abs(dy) > Math.abs(dx)) { // early jitter turned out vertical: let go
+      drag.dx = 0;
+      endDrag(true);
+      return;
+    }
+    // past the last page, or back past the start: rubber-band at a quarter speed
+    const wrong = !drag.to || (drag.side === 1 ? dx > 0 : dx < 0);
+    drag.dx = wrong ? dx * 0.25 : dx;
+    place(drag.dx, drag.w, drag.to ? drag.side : 0);
+  }, { passive: false });
+  const endDrag = (cancel) => {
+    if (!drag || drag.mode !== 'drag') { drag = null; return; }
+    if (drag.dx === undefined) drag.dx = 0;
+    const d = drag;
+    drag = null;
+    $('list').style.overflowY = '';
+    const fast = Math.abs(d.dx) / Math.max(1, Date.now() - d.t0) > 0.5;
+    const go = !cancel && d.to && Math.sign(d.dx) === -d.side && (Math.abs(d.dx) > d.w * 0.3 || fast);
+    if (go) {
+      settle(320, -d.side * d.w, d.w, d.side, () => setListSort(d.to, false)); // finish the turn, then swap the real list in
+    } else {
+      settle(280, 0, d.w, d.side);
+    }
+  };
+  $('list').addEventListener('touchend', () => endDrag(false), { passive: true });
+  $('list').addEventListener('touchcancel', () => endDrag(true), { passive: true });
+
+  localStorage.removeItem('hc_recent'); // the 48-hour filter button is gone (2026-12-28)
 
   // ---------- new space / tab / panel ----------
   let createCtx = null;
@@ -1590,6 +1752,7 @@ function main() {
 
   function addPending(text) {
     const wrap = renderMessage({ id: 'pending-' + Date.now(), role: 'user', text, queued: true });
+    wrap.classList.add('enter');
     wrap.querySelector('.meta').textContent = '보내는 중…';
     $('msg-list').append(wrap);
     $('messages').scrollTop = $('messages').scrollHeight;
@@ -1663,7 +1826,8 @@ function main() {
     // Whole page is new: we missed messages in between (or the cache is old), so start over.
     // No overlap at all also covers a terminal re-paired to another transcript (cache held the old one).
     const gap = state.seen.size && list.length && list.every((m) => !state.seen.has(m.id));
-    if (reset || gap || state.source !== 'transcript') {
+    const fromScratch = reset || gap || state.source !== 'transcript';
+    if (fromScratch) {
       resetMessages();
       state.cursor = data.cursor;
     }
@@ -1675,7 +1839,10 @@ function main() {
     }
     const fresh = list.filter((m) => !state.seen.has(m.id));
     settlePending(fresh);
-    $('msg-list').insertBefore(fragOf(fresh), $('msg-list').querySelector('.msg.pending'));
+    const frag = fragOf(fresh);
+    // only messages that arrive while you watch rise in; a page drawn from scratch stays still
+    if (!fromScratch && frag.lastChild) frag.lastChild.classList.add('enter');
+    $('msg-list').insertBefore(frag, $('msg-list').querySelector('.msg.pending'));
     linkifyIn($('msg-list'));
     askActivate();
     if (stick) box.scrollTop = box.scrollHeight;
@@ -1891,7 +2058,6 @@ function main() {
     tg.setAttribute('aria-pressed', String(on));
     tg.setAttribute('aria-label', on ? '대화 보기' : '화면 보기');
     tg.querySelector('.lbl').textContent = on ? '대화 보기' : '화면 보기';
-    tg.querySelector('.ico').textContent = on ? '💬' : '🖥️';
     if (on) refreshScreen($('screen-text'));
     else requestAnimationFrame(() => { // iPad: make WebKit re-measure after the wide terminal view is gone
       const app = document.querySelector('.app');
@@ -1937,7 +2103,8 @@ function main() {
   // Uploaded as soon as picked; the message gets the server paths appended when sent.
 
   const ATTACH_MAX = 5;
-  const ATTACH_BYTES = 8 * 1024 * 1024;
+  const ATTACH_BYTES = 8 * 1024 * 1024; // hc put limit (other machines)
+  const ATTACH_BYTES_LOCAL = 100 * 1024 * 1024; // this machine's terminals: the server writes the file itself
   const SHRINK_OVER = 4 * 1024 * 1024;
   let attachSeq = 0;
 
@@ -2010,7 +2177,7 @@ function main() {
         if (jpg) { blob = jpg; it.name = it.name.replace(/\.[^.]*$/, '') + '.jpg'; }
       }
       it.size = blob.size;
-      if (blob.size > ATTACH_BYTES) { it.status = 'toobig'; return; }
+      if (blob.size > (String(id).includes('/') ? ATTACH_BYTES : ATTACH_BYTES_LOCAL)) { it.status = 'toobig'; return; }
       const data = await toBase64(blob);
       if (it.removed) return;
       const r = await api(tpath(id, 'attach'), { method: 'POST', body: { name: it.name, data } });
@@ -2337,7 +2504,7 @@ function main() {
     fit();
   }
 
-  window.addEventListener('hashchange', route);
+  window.addEventListener('hashchange', route); // list ⇄ chat switch instantly (tried slide animations: they jumped on iOS)
   if ('serviceWorker' in navigator) {
     const hadController = !!navigator.serviceWorker.controller;
     navigator.serviceWorker.register('sw.js').then((reg) => {
