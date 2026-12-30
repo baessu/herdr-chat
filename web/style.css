@@ -339,7 +339,7 @@ body.in-chat .chat-pane { display: flex; }
 .bubble p.h { font-weight: 700; }
 .bubble ul, .bubble ol, .doc-body ul, .doc-body ol { margin: 0 0 5px; padding-left: 20px; }
 .bubble code, .doc-body code { padding: 1px 4px; border-radius: 4px; background: var(--code-bg); font-size: 0.9em; }
-.bubble pre, .doc-body pre { margin: 0 0 5px; padding: 6px 9px; overflow-x: auto; border-radius: 7px; background: var(--code-bg); font-size: var(--fs-sm); }
+.bubble pre, .doc-body pre { margin: 0 0 5px; padding: 6px 9px; border-radius: 7px; background: var(--code-bg); font-size: var(--fs-sm); white-space: pre-wrap; overflow-wrap: anywhere; }
 .bubble pre code, .doc-body pre code { padding: 0; background: none; }
 .bubble blockquote, .doc-body blockquote { margin: 0 0 5px; padding-left: 9px; border-left: 3px solid var(--line); color: var(--muted); }
 .bubble hr, .doc-body hr { border: 0; border-top: 1px solid var(--line); margin: 8px 0; }
